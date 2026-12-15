@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
 
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 DEFAULT_UPDATE_REPO = "plonkermanyawalley-dotcom/clipstar-updates-"          # "owner/repo" on GitHub
 FROZEN = getattr(sys, "frozen", False)
 APP_DIR = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent
@@ -46,7 +46,7 @@ DEFAULTS = {
     "hotkey": "f8", "clip_seconds": 60, "fps": 60, "width": 1280, "height": 960,
     "encoder": "h264_nvenc", "bitrate": "12M", "monitor": 0,
     "system_audio": "__default__", "mic_audio": None, "system_volume": 1.0, "mic_volume": 1.0,
-    "record_mode": "auto", "app_list": ["cs2.exe"], "game_names": {}, "steam_detect": True, "update_repo": "", "auto_update": True, "auto_clip": False, "auto_events": ["multi3", "multi4", "ace", "quick"], "auto_pre": 12, "auto_post": 6, "quick_n": 3, "quick_window": 8, "auto_sound": False, "gsi_token": "", "toast_on": True, "toast_pos": "bottom-right", "toast_secs": 4, "storage_limit_gb": 50.0, "when_full": "stop", "sound_volume": 0.7, "clips_dir": str(Path.home() / "Videos" / "clipstar"),
+    "record_mode": "auto", "app_list": ["cs2.exe"], "game_names": {}, "steam_detect": True, "update_repo": "", "auto_update": True, "auto_clip": False, "auto_events": ["multi3", "multi4", "ace", "quick"], "auto_pre": 12, "auto_post": 6, "quick_n": 3, "quick_window": 8, "auto_sound": False, "gsi_token": "", "hotkey2": "", "short_seconds": 15, "toast_on": True, "toast_pos": "bottom-right", "toast_secs": 4, "storage_limit_gb": 50.0, "when_full": "stop", "sound_volume": 0.7, "clips_dir": str(Path.home() / "Videos" / "clipstar"),
     "beep": True, "theme": "Clipstar",
 }
 def load_config():
@@ -140,6 +140,9 @@ def stylesheet_glass(t, solid=False):
     QLineEdit#search{{border-radius:16px;padding:7px 14px}}
     #clipcard{{background:{card};border:1px solid {edge};border-radius:15px}}
     #clipcard:hover{{border:1px solid {rgba(a, .65)}}}
+    #fav{{background:rgba(0,0,0,0.42);border:none;border-radius:15px;color:rgba(255,255,255,0.78);font-size:17px;padding:0}}
+    #fav:hover{{background:rgba(0,0,0,0.66);color:{a}}}
+    #fav[on="true"]{{background:rgba(0,0,0,0.62);color:{a}}}
     #badge{{background:{a};color:#10131a;border-radius:9px;padding:2px 9px;font-weight:bold;font-size:11px}}
     #cardtitle{{font-weight:bold;font-size:14px}} #meta{{color:#98a0b0;font-size:12px}}
     #section{{font-size:17px;font-weight:bold;padding-top:6px}}
@@ -496,10 +499,24 @@ def bitrate_bps(b):
     except ValueError: return 12e6
 def est_clip_bytes():
     return int(bitrate_bps(CFG["bitrate"]) * int(CFG["clip_seconds"]) / 8 * 1.05)
+FAV_FILE = CONFIG_DIR / "favorites.json"; FAV_KEY = "\u2605 Favourites"
+def _load_favs():
+    try: return {str(x) for x in json.loads(FAV_FILE.read_text(encoding="utf-8"))}
+    except Exception: return set()
+FAVS = _load_favs()
+def is_fav(path): return Path(path).name in FAVS
+def set_fav(path, on):
+    """Favourite clips are never removed by 'delete my oldest clips'. Saved next to settings.json."""
+    (FAVS.add if on else FAVS.discard)(Path(path).name)
+    try:
+        tmp = FAV_FILE.with_suffix(".tmp"); tmp.write_text(json.dumps(sorted(FAVS)), encoding="utf-8"); os.replace(tmp, FAV_FILE)
+    except OSError as e: print("favourites save failed:", e)
+
 def remove_clip_files(path):
     stem = Path(path).stem
     try: os.remove(path)
     except OSError as e: print("delete failed:", e); return False
+    if is_fav(path): set_fav(path, False)
     for ext in (".jpg", ".dur"):
         try: os.remove(THUMB_DIR / (stem + ext))
         except OSError: pass
@@ -797,7 +814,7 @@ def confirm_boot():
 
 class Bus(QObject):
     game = Signal(str); storage_full = Signal(); settings_changed = Signal(); toast = Signal(str)
-    clip_saved = Signal(str); status = Signal(str); thumb_ready = Signal(str); hotkey_set = Signal(str); update_state = Signal(object)
+    clip_saved = Signal(str); test_result = Signal(object); status = Signal(str); thumb_ready = Signal(str); hotkey_set = Signal(str); update_state = Signal(object)
 
 LOGO_PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAIAAAACACAYAAADDPmHLAAA9uklEQVR42s29e7RdV3Uf/Jtr7fO+V9K9ku6VdPWwLWETY8Cv2AYbbjABQx6ENr"
@@ -1180,10 +1197,11 @@ class Recorder:
             need = est_clip_bytes()
             for f in sorted(clip_files(), key=lambda f: f.stat().st_mtime):
                 if used + need <= limit: break
+                if f.name in FAVS: continue          # favourites are never deleted to make room
                 try: size = f.stat().st_size
                 except OSError: continue
                 if remove_clip_files(f): used -= size
-            return True
+            if used < limit: return True             # otherwise only favourites are left: behave like 'stop clipping'
         if CFG["beep"]: play_sound("full")
         self.bus.storage_full.emit()
         return False
@@ -1308,18 +1326,72 @@ class Recorder:
         self.quit.set(); self.stop_ffmpeg()
         if self.gsi: self.gsi.stop()
 
-HK_HANDLE = None
-def register_hotkey(rec):
-    global HK_HANDLE
+def explain_ffmpeg_error(text, enc=""):
+    """Plain-language reason for a failed ffmpeg run -> (what happened, what to try)."""
+    t = (text or "").lower()
+    if "no such filter" in t or "unknown filter" in t or "filter not found" in t:
+        return "This ffmpeg is too old to capture the screen (it needs version 6 or newer).", "Reinstall the newest Clipstar, or replace ffmpeg.exe with a recent build."
+    if "unknown encoder" in t or "encoder not found" in t:
+        m = re.search(r"unknown encoder '([^']+)'", text or "", re.I); name = m.group(1) if m else enc
+        return f"This ffmpeg doesn't include the '{name}' encoder.", "Pick a different encoder in Settings. CPU (libx264) always works."
+    if "887a0026" in t or "access_lost" in t or "access lost" in t:
+        return "Windows interrupted the screen capture (lock screen, display change or another recorder).", "Close other recording tools and run the test again."
+    if "nvenc" in t or "nvcuda" in t or "cuda" in t:
+        return "The NVIDIA encoder couldn't start.", "Update your GeForce driver, or pick another encoder in Settings."
+    if "amf" in t:
+        return "The AMD encoder couldn't start.", "Update your Radeon driver, or pick another encoder in Settings."
+    if "qsv" in t or "mfx" in t:
+        return "The Intel encoder couldn't start.", "Update your graphics driver, or pick another encoder in Settings."
+    if "output_idx" in t or "output index" in t or "no such output" in t:
+        return "Screen capture couldn't open that monitor.", "Set 'Monitor #' to 0 (your main screen) and try again."
+    if "no space left" in t:
+        return "The disk is full.", "Free some space on the drive that holds your temp folder."
+    if "permission denied" in t or "access is denied" in t:
+        return "Windows blocked writing the test file.", "Check that no security software is blocking Clipstar or ffmpeg."
+    return "Recording didn't start.", "Open the log from the tray menu (Open log file) and send me the last few lines."
+
+def run_recording_test(rec, seconds=3):
+    """Record a few seconds with the SAVED settings into a temp folder and check the result. Returns (ok, headline, detail)."""
+    d = BUFFER_DIR.parent / "clipstar_test"
     try:
-        if HK_HANDLE is not None:
-            try: keyboard.remove_hotkey(HK_HANDLE)
+        shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True, exist_ok=True)
+        cmd = rec.build_cmd(False); cmd = cmd[:-1] + ["-t", str(seconds), str(d / "t_%06d.ts")]
+        r = subprocess.run(cmd, capture_output=True, creationflags=NOWIN | LOWPRIO, timeout=seconds + 25)
+        err = r.stderr.decode(errors="replace"); outs = sorted(d.glob("t_*.ts")); size = sum(f.stat().st_size for f in outs); dur = sum((probe_duration(f) or 0) for f in outs)
+        if r.returncode == 0 and outs and size > 20000 and dur >= seconds * 0.6:
+            res = f"{CFG['width']}x{CFG['height']}" if int(CFG["width"]) > 0 else "your screen's size"
+            return True, f"Recording works: {dur:.1f} s captured with {CFG['encoder']} at {res}, {CFG['fps']} fps.", ""
+        what, fix = explain_ffmpeg_error(err, CFG["encoder"]); tail = "\n".join(err.strip().splitlines()[-5:])
+        return False, what, fix + (("\n\nDetails: " + tail) if tail else "")
+    except FileNotFoundError: return False, "ffmpeg.exe wasn't found.", "Reinstall Clipstar, or put ffmpeg.exe next to Clipstar.exe."
+    except subprocess.TimeoutExpired: return False, "The test took too long and was stopped.", "Close other recording tools and try again."
+    except Exception as e: return False, "The test couldn't run.", str(e)
+    finally: shutil.rmtree(d, ignore_errors=True)
+
+HK_HANDLE = HK_HANDLE2 = None
+def short_seconds(): return max(5, min(120, int(CFG.get("short_seconds", 15) or 15)))
+def register_hotkey(rec):
+    """The main clip hotkey, plus an optional second one that saves a shorter clip (e.g. F7 = last 15 s). True if every hotkey you set registered."""
+    global HK_HANDLE, HK_HANDLE2
+    ok = True
+    for h in (HK_HANDLE, HK_HANDLE2):
+        if h is not None:
+            try: keyboard.remove_hotkey(h)
             except Exception: pass
-            HK_HANDLE = None
+    HK_HANDLE = HK_HANDLE2 = None
+    try:
         HK_HANDLE = keyboard.add_hotkey(CFG["hotkey"], lambda: threading.Thread(target=rec.save_clip, daemon=True).start())
-        print("hotkey registered:", CFG["hotkey"], flush=True); return True
+        print("hotkey registered:", CFG["hotkey"], flush=True)
     except Exception as e:
-        print("hotkey error:", e, flush=True); return False
+        print("hotkey error:", e, flush=True); ok = False
+    k2 = str(CFG.get("hotkey2") or "").strip().lower()
+    if k2 and k2 != str(CFG["hotkey"]).lower():
+        try:
+            HK_HANDLE2 = keyboard.add_hotkey(k2, lambda: threading.Thread(target=rec.save_clip, kwargs=dict(seconds=short_seconds()), daemon=True).start())
+            print("short-clip hotkey registered:", k2, flush=True)
+        except Exception as e:
+            print("short-clip hotkey error:", e, flush=True); ok = False
+    return ok
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 def startup_enabled():
@@ -1366,7 +1438,7 @@ class ClickLabel(QLabel):
         super().mouseReleaseEvent(e)
 
 class ClipCard(QFrame):
-    watch = Signal(str); delete = Signal(str)
+    watch = Signal(str); delete = Signal(str); faved = Signal(str)
     def __init__(self, path, game, bus):
         super().__init__(); self.setObjectName("clipcard"); self.setFixedWidth(CARD_W)
         self.path, self.game, self.bus = str(path), game, bus
@@ -1375,6 +1447,8 @@ class ClipCard(QFrame):
         self.title = QLabel(game or "Clip"); self.title.setObjectName("cardtitle")
         ev = clip_event(Path(path).stem)
         if ev: self.badge = QLabel(ev, self.thumb); self.badge.setObjectName("badge"); self.badge.move(8, 8); self.badge.adjustSize()
+        self.star = QPushButton("\u2606", self.thumb); self.star.setObjectName("fav"); self.star.setCursor(Qt.PointingHandCursor); self.star.setFixedSize(30, 30)
+        self.star.move(THUMB_W - 38, 8); self.star.setToolTip("Favourite: never deleted by 'delete my oldest clips'"); self.star.clicked.connect(self.toggle_fav); self.paint_star()
         self.meta = QLabel(""); self.meta.setObjectName("meta")
         copy = QPushButton("Copy clip"); copy.setObjectName("flat"); copy.clicked.connect(self.copy_clip)
         folder = QPushButton("Folder"); folder.setObjectName("flat"); folder.clicked.connect(self.show_folder)
@@ -1384,6 +1458,10 @@ class ClipCard(QFrame):
         lay = QVBoxLayout(self); lay.setContentsMargins(8, 8, 8, 10); lay.setSpacing(5)
         lay.addWidget(self.thumb); lay.addSpacing(4); lay.addWidget(self.title); lay.addWidget(self.meta); lay.addSpacing(2); lay.addLayout(row)
         self.update_meta(); self.refresh_thumb()
+    def paint_star(self):
+        on = is_fav(self.path); self.star.setText("\u2605" if on else "\u2606"); self.star.setProperty("on", "true" if on else "false")
+        self.star.style().unpolish(self.star); self.star.style().polish(self.star)
+    def toggle_fav(self): set_fav(self.path, not is_fav(self.path)); self.paint_star(); self.faved.emit(self.path)
     def update_meta(self): self.meta.setText(f"{fmt_size(self.size)}   •   {fmt_ago(self.mtime)}")
     def refresh_thumb(self):
         self.thumb.setPixmap(thumb_pixmap(THUMB_DIR / (Path(self.path).stem + ".jpg"), get_dur(self.path)))
@@ -1419,15 +1497,22 @@ class LibraryPage(QWidget):
             sp = str(f)
             if sp not in self.cards:
                 game = parse_clip(f.stem)[1]
-                c = ClipCard(f, game, self.bus); c.watch.connect(self.open_clip); c.delete.connect(self.delete_clip)
+                c = ClipCard(f, game, self.bus); c.watch.connect(self.open_clip); c.delete.connect(self.delete_clip); c.faved.connect(self.on_fav)
                 self.cards[sp] = c
                 if not (THUMB_DIR / (f.stem + ".jpg")).exists() or get_dur(f) is None: missing.append(f)
             else: self.cards[sp].update_meta()
         self.order = [str(f) for f in files]
+        self.emit_summary(len(files)); self.relayout()
+        if missing: threading.Thread(target=self.make_thumbs, args=(missing,), daemon=True).start()
+
+    def emit_summary(self, total=None):
         counts = {}
         for c in self.cards.values(): k = c.game or "Other"; counts[k] = counts.get(k, 0) + 1
-        self.summary.emit(len(files), counts); self.relayout()
-        if missing: threading.Thread(target=self.make_thumbs, args=(missing,), daemon=True).start()
+        nf = sum(1 for c in self.cards.values() if is_fav(c.path))
+        if nf: counts[FAV_KEY] = nf
+        self.summary.emit(len(self.cards) if total is None else total, counts)
+
+    def on_fav(self, path): self.emit_summary(); self.relayout()
 
     def make_thumbs(self, files):
         for f in files:
@@ -1442,7 +1527,9 @@ class LibraryPage(QWidget):
     def set_search(self, text): self.search = text.strip().lower(); self.relayout()
 
     def matches(self, c):
-        if self.filter is not None and (c.game or "Other") != self.filter: return False
+        if self.filter == FAV_KEY:
+            if not is_fav(c.path): return False
+        elif self.filter is not None and (c.game or "Other") != self.filter: return False
         return not self.search or self.search in (c.game or "").lower() or self.search in Path(c.path).name.lower()
 
     def relayout(self):
@@ -1472,7 +1559,8 @@ class LibraryPage(QWidget):
     def showEvent(self, e): super().showEvent(e); self.timer.start(40)
 
     def delete_clip(self, path):
-        if QMessageBox.question(self, "Delete clip", f"Delete {Path(path).name}?") != QMessageBox.Yes: return
+        note = "\n\nThis clip is one of your favourites." if is_fav(path) else ""
+        if QMessageBox.question(self, "Delete clip", f"Delete {Path(path).name}?{note}") != QMessageBox.Yes: return
         remove_clip_files(path); self.refresh()
 
 class PlayerPage(QWidget):
@@ -1525,7 +1613,16 @@ class SettingsPage(QWidget):
         self.hotkey = CFG["hotkey"]
         form = QFormLayout(); form.setLabelAlignment(Qt.AlignRight); form.setVerticalSpacing(12)
         self.hk = QPushButton(self.hotkey.upper()); self.hk.clicked.connect(self.capture_hotkey)
-        bus.hotkey_set.connect(self.on_hotkey)
+        bus.hotkey_set.connect(self.on_hotkey); self._cap = "hk"
+        self.hotkey2 = str(CFG.get("hotkey2") or "").lower()
+        self.hk2 = QPushButton(self.hotkey2.upper() if self.hotkey2 else "Off"); self.hk2.clicked.connect(self.capture_hotkey2)
+        self.hk2_off = QPushButton("Turn off"); self.hk2_off.clicked.connect(lambda: self.on_hotkey2(""))
+        self.short_s = QSpinBox(); self.short_s.setRange(5, 120); self.short_s.setSuffix(" s"); self.short_s.setValue(int(CFG.get("short_seconds", 15)))
+        h2 = QHBoxLayout(); h2.setContentsMargins(0, 0, 0, 0); h2.addWidget(self.hk2); h2.addWidget(QLabel("saves the last")); h2.addWidget(self.short_s); h2.addWidget(self.hk2_off); h2.addStretch()
+        self.hk2_row = QWidget(); self.hk2_row.setLayout(h2)
+        self.rt_btn = QPushButton("Test recording"); self.rt_btn.clicked.connect(self.run_rec_test)
+        self.rt_lbl = QLabel("Records 3 seconds with your saved settings and tells you what's wrong if it can't. Press Save & apply first."); self.rt_lbl.setObjectName("hint"); self.rt_lbl.setWordWrap(True)
+        bus.test_result.connect(self.on_rec_test)
         self.secs = QSpinBox(); self.secs.setRange(30, 180); self.secs.setSingleStep(5); self.secs.setSuffix(" s")
         self.secs.setValue(int(CFG["clip_seconds"])); self.secs.setFixedWidth(90)
         self.secs_slider = QSlider(Qt.Horizontal); self.secs_slider.setRange(30, 180); self.secs_slider.setSingleStep(5)
@@ -1577,8 +1674,8 @@ class SettingsPage(QWidget):
             lambda: self.apply_theme(self.theme.currentData()))
         def head(t): l = QLabel(t); l.setObjectName("status"); return l
         form.addRow(head("RECORDING"))
-        for lab, w in (("Clip hotkey", self.hk), ("Clip length", self.len_row), ("", self.buf_lbl), ("Resolution", self.res), ("Frame rate", self.fps),
-                       ("Quality", self.qual), ("Encoder", self.enc), ("Monitor #", self.mon)): form.addRow(lab, w)
+        for lab, w in (("Clip hotkey", self.hk), ("Short-clip hotkey", self.hk2_row), ("Clip length", self.len_row), ("", self.buf_lbl), ("Resolution", self.res), ("Frame rate", self.fps),
+                       ("Quality", self.qual), ("Encoder", self.enc), ("Monitor #", self.mon), ("Check it works", self.rt_btn), ("", self.rt_lbl)): form.addRow(lab, w)
         form.addRow(head("WHAT TO RECORD"))
         form.addRow("Record when", self.mode); form.addRow("Apps in my list", self.apps); form.addRow("Game names (optional)", self.gnames)
         form.addRow("Add a running app", add_row); form.addRow("", self.mode_hint)
@@ -1753,21 +1850,33 @@ class SettingsPage(QWidget):
             if i < 0 and CFG[key]: combo.addItem(str(CFG[key]) + "  (not found)", CFG[key]); i = combo.count() - 1
             combo.setCurrentIndex(max(0, i))
 
-    def capture_hotkey(self):
-        self.hk.setText("Press a key...")
+    def run_rec_test(self):
+        self.rt_btn.setEnabled(False); self.rt_lbl.setStyleSheet(""); self.rt_lbl.setText("Testing... this takes a few seconds.")
+        threading.Thread(target=lambda: self.bus.test_result.emit(run_recording_test(self.rec)), daemon=True).start()
+    def on_rec_test(self, res):
+        ok, head, detail = res; self.rt_btn.setEnabled(True)
+        self.rt_lbl.setText(("\u2713  " if ok else "\u2717  ") + head + (("\n" + detail) if detail else "")); self.rt_lbl.setStyleSheet("color:#4ade80" if ok else "color:#ff6b6b")
+    def capture_hotkey(self): self._capture("hk")
+    def capture_hotkey2(self): self._capture("hk2")
+    def _capture(self, which):
+        self._cap = which; (self.hk if which == "hk" else self.hk2).setText("Press a key..."); cur = self.hotkey if which == "hk" else self.hotkey2
         def work():
             try: k = keyboard.read_hotkey(suppress=False)
-            except Exception: k = self.hotkey
+            except Exception: k = cur
             self.bus.hotkey_set.emit(k)
         threading.Thread(target=work, daemon=True).start()
-    def on_hotkey(self, k): self.hotkey = k; self.hk.setText(k.upper())
+    def on_hotkey(self, k):
+        if self._cap == "hk2": self.on_hotkey2(k)
+        else: self.hotkey = k; self.hk.setText(k.upper())
+    def on_hotkey2(self, k): self.hotkey2 = k; self.hk2.setText(k.upper() if k else "Off")
     def browse(self):
         d = QFileDialog.getExistingDirectory(self, "Clips folder", self.folder.text())
         if d: self.folder.setText(d)
 
     def save(self):
         w, h = (int(v) for v in self.res.currentData().split("x"))
-        CFG.update(hotkey=self.hotkey, clip_seconds=self.secs.value(), width=w, height=h, fps=self.fps.currentData(),
+        if self.hotkey2 and self.hotkey2.lower() == self.hotkey.lower(): self.on_hotkey2("")   # the same key can't do both
+        CFG.update(hotkey=self.hotkey, hotkey2=self.hotkey2, short_seconds=self.short_s.value(), clip_seconds=self.secs.value(), width=w, height=h, fps=self.fps.currentData(),
                    bitrate=self.qual.currentData(), encoder=self.enc.currentData(), monitor=self.mon.value(),
                    system_audio=self.sysdev.currentData(), mic_audio=self.micdev.currentData(),
                    system_volume=self.sysvol.value() / 100, mic_volume=self.micvol.value() / 100,
@@ -1784,7 +1893,7 @@ class SettingsPage(QWidget):
         try: set_startup(self.start.isChecked())
         except OSError as e: print("startup error:", e)
         ok = register_hotkey(self.rec); self.rec.ensure_gsi(); self.rec.restart()
-        self.msg.setText("Saved - recorder restarting." if ok else "Saved, but that hotkey is invalid.")
+        self.msg.setText("Saved - recorder restarting." if ok else "Saved, but one of the hotkeys is invalid.")
         self.store_lbl.setText(f"Currently using {fmt_size(storage_used())}")
         self.bus.clip_saved.emit(""); self.bus.settings_changed.emit()
 
@@ -2069,7 +2178,7 @@ class MainWindow(QWidget):
         for b in self.game_btns.values(): self.nav_group.removeButton(b); b.hide(); b.setParent(None); b.deleteLater()
         self.game_btns = {}
         while self.games_box.count(): self.games_box.takeAt(0)
-        for name, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0].lower())):
+        for name, n in sorted(counts.items(), key=lambda kv: (kv[0] != FAV_KEY, -kv[1], kv[0].lower())):
             b = self.nav(f"{name}   ·   {n}"); b.clicked.connect(lambda _=False, g=name: self.show_library(g))
             self.games_box.addWidget(b); self.game_btns[name] = b
         if self.cur_filter is not None and self.cur_filter not in self.game_btns: self.cur_filter = None; self.library.set_filter(None)
@@ -2089,7 +2198,8 @@ class MainWindow(QWidget):
             self.pulse.stop(); self.rec_fx.setBlurRadius(0); self.status.setText(self._status); self.status.setStyleSheet("")
     def refresh_chip(self):
         m, sec = divmod(int(CFG["clip_seconds"]), 60)
-        self.chip.setText(f"{CFG['hotkey'].upper()}   ·   Clip {m}:{sec:02d}")
+        extra = f"     {CFG['hotkey2'].upper()}   ·   {short_seconds()} s" if CFG.get("hotkey2") and str(CFG["hotkey2"]).lower() != str(CFG["hotkey"]).lower() else ""
+        self.chip.setText(f"{CFG['hotkey'].upper()}   ·   Clip {m}:{sec:02d}{extra}")
     def on_settings_changed(self): self.refresh_chip(); self.update_storage(); self.library.refresh()
 
     def update_storage(self):
@@ -2176,7 +2286,7 @@ def main():
                                                       "Delete some clips or raise the limit in Settings.", QSystemTrayIcon.Warning, 6000))
     bus.toast.connect(lambda t: tray.showMessage("Clipstar", t, QSystemTrayIcon.Information, 2000))
     if not register_hotkey(rec):
-        tray.showMessage("Clipstar", f"Couldn't register the {CFG['hotkey'].upper()} hotkey. Try another key in Settings.", QSystemTrayIcon.Warning, 6000)
+        tray.showMessage("Clipstar", "Couldn't register a clip hotkey. Try another key in Settings.", QSystemTrayIcon.Warning, 6000)
     rec.start(); rec.ensure_gsi()
     if "--minimized" not in sys.argv: win.show()
     QTimer.singleShot(20000, confirm_boot)
