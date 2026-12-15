@@ -20,8 +20,8 @@ try:
 except ImportError:
     winreg = winsound = None
 from PySide6.QtCore import Qt, QUrl, QSize, Signal, QObject, QEvent, QVariantAnimation, QTimer, QMimeData, QRectF
-from PySide6.QtGui import QIcon, QPixmap, QPainter, QPolygonF, QColor, QFont, QLinearGradient, QPainterPath, QPen
-from PySide6.QtCore import QPointF
+from PySide6.QtGui import QIcon, QPixmap, QPainter, QPolygonF, QColor, QFont, QLinearGradient, QPainterPath, QPen, QBrush
+from PySide6.QtCore import QPointF, QEasingCurve
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QLabel,
     QPushButton, QListWidget, QListWidgetItem, QSlider, QComboBox, QSpinBox, QCheckBox, QLineEdit,
     QFormLayout, QScrollArea, QFileDialog, QMessageBox, QSystemTrayIcon, QMenu, QGraphicsDropShadowEffect,
@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
 
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 DEFAULT_UPDATE_REPO = "plonkermanyawalley-dotcom/clipstar-updates-"          # "owner/repo" on GitHub
 FROZEN = getattr(sys, "frozen", False)
 APP_DIR = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent
@@ -46,7 +46,7 @@ DEFAULTS = {
     "hotkey": "f8", "clip_seconds": 60, "fps": 60, "width": 1280, "height": 960,
     "encoder": "h264_nvenc", "bitrate": "12M", "monitor": 0,
     "system_audio": "__default__", "mic_audio": None, "system_volume": 1.0, "mic_volume": 1.0,
-    "record_mode": "auto", "app_list": ["cs2.exe"], "game_names": {}, "steam_detect": True, "update_repo": "", "auto_update": True, "auto_clip": False, "auto_events": ["multi3", "multi4", "ace", "quick"], "auto_pre": 12, "auto_post": 6, "quick_n": 3, "quick_window": 8, "auto_sound": False, "gsi_token": "", "storage_limit_gb": 50.0, "when_full": "stop", "sound_volume": 0.7, "clips_dir": str(Path.home() / "Videos" / "clipstar"),
+    "record_mode": "auto", "app_list": ["cs2.exe"], "game_names": {}, "steam_detect": True, "update_repo": "", "auto_update": True, "auto_clip": False, "auto_events": ["multi3", "multi4", "ace", "quick"], "auto_pre": 12, "auto_post": 6, "quick_n": 3, "quick_window": 8, "auto_sound": False, "gsi_token": "", "toast_on": True, "toast_pos": "bottom-right", "toast_secs": 4, "storage_limit_gb": 50.0, "when_full": "stop", "sound_volume": 0.7, "clips_dir": str(Path.home() / "Videos" / "clipstar"),
     "beep": True, "theme": "Clipstar",
 }
 def load_config():
@@ -514,6 +514,29 @@ def probe_duration(path):
         return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else None
     except Exception:
         return None
+
+def make_thumb(f):
+    """Make (or reuse) a clip's thumbnail and length. Safe to call from several threads at once. Returns (jpg path or None, seconds or None)."""
+    f = Path(f); out = THUMB_DIR / (f.stem + ".jpg")
+    if not out.exists():
+        tmp = THUMB_DIR / f"{f.stem}.{threading.get_ident()}.tmp.jpg"
+        try:
+            for ss in ("1", "0"):
+                subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-ss", ss, "-i", str(f), "-frames:v", "1", "-vf", "scale=560:-1", str(tmp)], creationflags=NOWIN)
+                if tmp.exists(): break
+            if tmp.exists():
+                try: os.replace(tmp, out)
+                except OSError: pass
+        finally:
+            try: tmp.unlink()
+            except OSError: pass
+    d = get_dur(f)
+    if d is None:
+        d = probe_duration(f)
+        if d:
+            try: (THUMB_DIR / (f.stem + ".dur")).write_text(str(d))
+            except OSError: pass
+    return (out if out.exists() else None), d
 
 # --- sounds: short synthesized chimes (played from small wav files; no external assets) ---
 SOUND_DIR = CONFIG_DIR / "sounds"; SOUND_DIR.mkdir(exist_ok=True)
@@ -1408,13 +1431,7 @@ class LibraryPage(QWidget):
 
     def make_thumbs(self, files):
         for f in files:
-            out = THUMB_DIR / (f.stem + ".jpg")
-            if not out.exists():
-                for ss in ("1", "0"):
-                    subprocess.run([FFMPEG, "-loglevel", "error", "-y", "-ss", ss, "-i", str(f), "-frames:v", "1", "-vf", "scale=560:-1", str(out)], creationflags=NOWIN)
-                    if out.exists(): break
-            d = probe_duration(f)
-            if d: (THUMB_DIR / (f.stem + ".dur")).write_text(str(d))
+            make_thumb(f)
             self.bus.thumb_ready.emit(str(f))
 
     def on_thumb(self, path):
@@ -1596,6 +1613,14 @@ class SettingsPage(QWidget):
         form.addRow(head("STORAGE & SOUND"))
         form.addRow("Max storage for clips", self.limit_row); form.addRow("When it's full", self.whenfull); form.addRow("", self.store_lbl)
         form.addRow("", self.beep); form.addRow("  Sound volume", self.sound_row)
+        self.t_on = QCheckBox("Show a popup with the clip's thumbnail when a clip is saved"); self.t_on.setChecked(bool(CFG.get("toast_on", True)))
+        self.t_pos = QComboBox()
+        for lbl, val in TOAST_POS: self.t_pos.addItem(lbl, val)
+        self.t_pos.setCurrentIndex(max(0, self.t_pos.findData(CFG.get("toast_pos", "bottom-right"))))
+        self.t_secs = QSpinBox(); self.t_secs.setRange(2, 10); self.t_secs.setSuffix(" seconds"); self.t_secs.setValue(int(CFG.get("toast_secs", 4)))
+        self.t_test = QPushButton("Preview popup"); self.t_test.clicked.connect(self.preview_toast)
+        trow2 = QHBoxLayout(); trow2.addWidget(self.t_pos); trow2.addWidget(self.t_secs); trow2.addWidget(self.t_test); trow2.addStretch()
+        form.addRow("", self.t_on); form.addRow("  Popup corner / time", trow2)
         form.addRow(head("GENERAL"))
         form.addRow("Clips folder", fr); form.addRow("Theme", self.theme)
         form.addRow("", self.start)
@@ -1661,6 +1686,10 @@ class SettingsPage(QWidget):
         try: restart_app()
         except OSError as e: self.upd_lbl.setText(f"Installed, but couldn't restart automatically ({e}). Quit and reopen Clipstar."); return
         self.rec.shutdown(); QApplication.quit()
+
+    def preview_toast(self):
+        tm = getattr(self.bus, "toaster", None)
+        if tm: tm.preview(pos=self.t_pos.currentData(), secs=self.t_secs.value())
 
     def update_cs2_lbl(self):
         if not cs2_cfg_dir(): self.cs2_lbl.setText("Counter-Strike 2 wasn't found in your Steam libraries.")
@@ -1750,7 +1779,7 @@ class SettingsPage(QWidget):
                    update_repo=self.repo.text().strip(), auto_update=self.autoupd.isChecked(),
                    auto_clip=self.auto_on.isChecked(), auto_events=[k for k, cb in self.ev_boxes.items() if cb.isChecked()],
                    auto_pre=self.a_pre.value(), auto_post=self.a_post.value(), quick_n=self.q_n.value(), quick_window=self.q_win.value(),
-                   auto_sound=self.a_sound.isChecked())
+                   auto_sound=self.a_sound.isChecked(), toast_on=self.t_on.isChecked(), toast_pos=self.t_pos.currentData(), toast_secs=self.t_secs.value())
         NAME_CACHE.clear(); save_config(); clips_dir(); ensure_sounds()
         try: set_startup(self.start.isChecked())
         except OSError as e: print("startup error:", e)
@@ -1758,6 +1787,194 @@ class SettingsPage(QWidget):
         self.msg.setText("Saved - recorder restarting." if ok else "Saved, but that hotkey is invalid.")
         self.store_lbl.setText(f"Currently using {fmt_size(storage_used())}")
         self.bus.clip_saved.emit(""); self.bus.settings_changed.emit()
+
+# --- pop-up when a clip is saved: slides in, counts down, fades out; drawn in the active theme's colours ---
+TOAST_POS = [("Bottom right", "bottom-right"), ("Bottom left", "bottom-left"), ("Top right", "top-right"), ("Top left", "top-left")]
+
+class ClipToast(QWidget):
+    """Click-through, never takes focus, and is hidden from screen capture so it doesn't end up in your clips.
+    Everything is painted by hand inside one fixed transparent window, so animating it never moves or resizes the window (that is what keeps it smooth)."""
+    CW, CH, M, SL = 404, 112, 26, 48      # card size, shadow margin, slide distance
+    TW, TH = 144, 81                       # thumbnail
+
+    def __init__(self):
+        super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.WindowDoesNotAcceptFocus | Qt.WindowTransparentForInput)
+        self.setAttribute(Qt.WA_TranslucentBackground); self.setAttribute(Qt.WA_ShowWithoutActivating); self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.setFixedSize(self.CW + 2 * self.M + self.SL, self.CH + 2 * self.M)
+        self.vis = self.bar = self.pulse = 0.0; self.dir = 1; self.x_rest = self.M; self.hiding = False
+        self.t = THEMES["Clipstar"]; self.kind = "ok"; self.title = self.l2 = self.l3 = self.l4 = ""; self.thumb_pm = None; self.affinity_set = False
+        self.a_vis = QVariantAnimation(self); self.a_vis.valueChanged.connect(self._set_vis)
+        self.a_bar = QVariantAnimation(self); self.a_bar.setStartValue(0.0); self.a_bar.setEndValue(1.0); self.a_bar.setEasingCurve(QEasingCurve.Linear); self.a_bar.valueChanged.connect(self._set_bar)
+        self.a_pulse = QVariantAnimation(self); self.a_pulse.setStartValue(1.0); self.a_pulse.setEndValue(0.0); self.a_pulse.setDuration(750)
+        self.a_pulse.setEasingCurve(QEasingCurve.OutCubic); self.a_pulse.valueChanged.connect(self._set_pulse)
+
+    # --- animation plumbing ---
+    def _set_vis(self, v):
+        self.vis = float(v); self.update()
+        if self.hiding and self.vis <= 0.001: self.hide()
+    def _set_bar(self, v):
+        self.bar = float(v); self.update()
+        if self.bar >= 0.999 and not self.hiding: self.dismiss()
+    def _set_pulse(self, v): self.pulse = float(v); self.update()
+
+    @staticmethod
+    def _run(a, start, end, ms, curve):
+        """(Re)start an animation from the beginning. Qt emits the END value the moment you change the target of a stopped animation,
+        which would make the slide snap or the fade skip, so it is configured silently first."""
+        a.stop(); a.blockSignals(True)
+        a.setEasingCurve(curve); a.setDuration(max(1, int(ms))); a.setStartValue(float(start)); a.setEndValue(float(end)); a.setCurrentTime(0)
+        a.blockSignals(False); a.start()
+
+    def dismiss(self):
+        if self.hiding or not self.isVisible(): return
+        self.hiding = True; self.a_bar.stop()
+        self._run(self.a_vis, self.vis, 0.0, 360 * max(self.vis, 0.15), QEasingCurve.InOutCubic)
+
+    def place(self, pos):
+        right = str(pos).endswith("right") if pos else True; top = str(pos).startswith("top")
+        self.dir = 1 if right else -1; self.x_rest = self.M if right else self.M + self.SL
+        scs = QApplication.screens(); idx = int(CFG.get("monitor", 0) or 0)
+        scr = scs[idx] if 0 <= idx < len(scs) else QApplication.primaryScreen()
+        g = scr.availableGeometry(); mg = 22
+        x = g.right() + 1 - mg - (self.x_rest + self.CW) if right else g.left() + mg - self.x_rest
+        y = g.top() + mg - self.M if top else g.bottom() + 1 - mg - self.CH - self.M
+        self.move(int(x), int(y))
+
+    def popup(self, title="Clip saved", l2="", l3="", l4="", jpg=None, badge=None, dur=None, kind="ok", pos=None, secs=None):
+        self.t = THEMES.get(CFG.get("theme"), THEMES["Clipstar"]); self.kind = kind
+        self.title, self.l2, self.l3, self.l4 = title, l2, l3, l4
+        ca = QColor("#ff5a5f" if kind == "warn" else self.t["accent"])
+        self.thumb_pm = self._build_thumb(jpg, dur, badge, ca)
+        self.place(pos or CFG.get("toast_pos", "bottom-right"))
+        secs = max(1.5, float(secs or CFG.get("toast_secs", 4)))
+        if not self.isVisible(): self.vis = 0.0
+        self.hiding = False
+        self.bar = 0.0
+        self._run(self.a_bar, 0.0, 1.0, secs * 1000, QEasingCurve.Linear)
+        self._run(self.a_vis, self.vis, 1.0, 460 * (1.0 - self.vis) + 60, QEasingCurve.OutCubic)
+        self._run(self.a_pulse, 1.0, 0.0, 750, QEasingCurve.OutCubic)
+        if not self.isVisible(): self.show()
+        self.raise_()
+        if IS_WIN and not self.affinity_set:
+            try: ctypes.windll.user32.SetWindowDisplayAffinity(int(self.winId()), 0x11); self.affinity_set = True   # WDA_EXCLUDEFROMCAPTURE: keeps the popup out of your recordings
+            except Exception: pass
+        self.update()
+
+    def _build_thumb(self, jpg, dur, badge, ca):
+        r = self.devicePixelRatioF() or 1.0; TW, TH = self.TW, self.TH
+        out = QPixmap(int(TW * r), int(TH * r)); out.setDevicePixelRatio(r); out.fill(Qt.transparent)
+        q = QPainter(out); q.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
+        path = QPainterPath(); path.addRoundedRect(0, 0, TW, TH, 10, 10); q.setClipPath(path); q.fillRect(0, 0, TW, TH, QColor(10, 11, 15))
+        pm = QPixmap(str(jpg)) if jpg and Path(jpg).exists() else QPixmap()
+        if not pm.isNull():
+            pm = pm.scaled(int(TW * r), int(TH * r), Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
+            q.drawPixmap(QPointF((TW - pm.width() / r) / 2, (TH - pm.height() / r) / 2), pm)
+        else:
+            f = QFont(QApplication.font()); f.setPixelSize(34); q.setFont(f); q.setPen(QColor(ca.red(), ca.green(), ca.blue(), 190)); q.drawText(QRectF(0, 0, TW, TH), Qt.AlignCenter, "\u2605")
+        f = QFont(QApplication.font()); f.setBold(True); f.setPixelSize(11); q.setFont(f); fm = q.fontMetrics(); q.setClipping(False)
+        if dur:
+            txt = f"{int(dur // 60)}:{int(dur % 60):02d}"; bw = fm.horizontalAdvance(txt) + 14
+            q.setPen(Qt.NoPen); q.setBrush(QColor(0, 0, 0, 175)); q.drawRoundedRect(QRectF(TW - bw - 6, TH - 24, bw, 18), 6, 6)
+            q.setPen(QColor("white")); q.drawText(QRectF(TW - bw - 6, TH - 24, bw, 18), Qt.AlignCenter, txt)
+        if badge:
+            f.setPixelSize(10); q.setFont(f); fm = q.fontMetrics(); bw = fm.horizontalAdvance(badge) + 14
+            q.setPen(Qt.NoPen); q.setBrush(ca); q.drawRoundedRect(QRectF(6, 6, bw, 17), 6, 6)
+            q.setPen(QColor(20, 16, 8)); q.drawText(QRectF(6, 6, bw, 17), Qt.AlignCenter, badge)
+        q.end(); return out
+
+    def paintEvent(self, e):
+        if self.vis <= 0.002: return
+        t, warn = self.t, self.kind == "warn"
+        ca, cb = QColor("#ff5a5f" if warn else t["accent"]), QColor("#ff9a5c" if warn else t.get("accent2", t["accent"]))
+        W, H, R = self.CW, self.CH, 18
+        x = self.x_rest + self.dir * (1.0 - self.vis) * self.SL; y = float(self.M)
+        p = QPainter(self); p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform | QPainter.TextAntialiasing)
+        p.setOpacity(max(0.0, min(1.0, self.vis))); p.setPen(Qt.NoPen)
+        for i in range(10):    # soft shadow, then a glow in the theme's accent colour that flares when a new clip arrives
+            k = 1 - i / 10; sh = QColor(0, 0, 0, int(15 * k)); p.setBrush(sh)
+            p.drawRoundedRect(QRectF(x - i * 2.2, y - i * 2.2 + 8, W + i * 4.4, H + i * 4.4), R + i * 2.2, R + i * 2.2)
+        for i in range(8):
+            k = 1 - i / 8; g = QColor(ca); g.setAlpha(int((9 + 34 * self.pulse) * k)); p.setBrush(g)
+            p.drawRoundedRect(QRectF(x - i * 2.4, y - i * 2.4, W + i * 4.8, H + i * 4.8), R + i * 2.4, R + i * 2.4)
+        card = QRectF(x, y, W, H)
+        body = QLinearGradient(card.topLeft(), card.bottomRight())
+        for pos, col in zip((0.0, 0.55, 1.0), t["stops"]): c = QColor(col); c.setAlpha(244); body.setColorAt(pos, c)
+        p.setBrush(QBrush(body)); p.drawRoundedRect(card, R, R)
+        glass = QLinearGradient(card.topLeft(), card.bottomLeft()); glass.setColorAt(0, QColor(255, 255, 255, 30)); glass.setColorAt(1, QColor(255, 255, 255, 5))
+        p.setBrush(QBrush(glass)); p.drawRoundedRect(card, R, R)
+        edge = QLinearGradient(card.topLeft(), card.bottomRight())
+        ea, eb = QColor(ca), QColor(cb); ea.setAlpha(int(120 + 120 * self.pulse)); eb.setAlpha(int(70 + 110 * self.pulse)); edge.setColorAt(0, ea); edge.setColorAt(1, eb)
+        pen = QPen(QBrush(edge), 1.4); p.setBrush(Qt.NoBrush); p.setPen(pen); p.drawRoundedRect(card.adjusted(0.7, 0.7, -0.7, -0.7), R - 0.7, R - 0.7)
+        if self.thumb_pm is not None:
+            p.drawPixmap(QPointF(x + 14, y + (H - self.TH) / 2), self.thumb_pm)
+            p.setBrush(Qt.NoBrush); p.setPen(QPen(QColor(255, 255, 255, 46), 1)); p.drawRoundedRect(QRectF(x + 14.5, y + (H - self.TH) / 2 + 0.5, self.TW - 1, self.TH - 1), 10, 10)
+        tx = x + 14 + self.TW + 14; tw = W - 14 - self.TW - 14 - 14
+        ic = QLinearGradient(tx, y + 16, tx + 20, y + 36); ic.setColorAt(0, ca); ic.setColorAt(1, cb)
+        p.setPen(Qt.NoPen); p.setBrush(QBrush(ic)); p.drawEllipse(QRectF(tx, y + 16, 20, 20))
+        if warn:
+            f = QFont(QApplication.font()); f.setBold(True); f.setPixelSize(13); p.setFont(f); p.setPen(QColor(30, 8, 10)); p.drawText(QRectF(tx, y + 16, 20, 20), Qt.AlignCenter, "!")
+        else:
+            ck = QPainterPath(); ck.moveTo(tx + 5.6, y + 26.2); ck.lineTo(tx + 8.7, y + 29.3); ck.lineTo(tx + 14.6, y + 22.6)
+            p.setBrush(Qt.NoBrush); cp = QPen(QColor(22, 18, 10), 2.2); cp.setCapStyle(Qt.RoundCap); cp.setJoinStyle(Qt.RoundJoin); p.setPen(cp); p.drawPath(ck)
+        txt = QColor(t["text"])
+        f = QFont(QApplication.font()); f.setBold(True); f.setPixelSize(15); p.setFont(f); p.setPen(txt)
+        p.drawText(QRectF(tx + 28, y + 14, tw - 28, 24), Qt.AlignVCenter | Qt.AlignLeft, p.fontMetrics().elidedText(self.title, Qt.ElideRight, int(tw - 28)))
+        yy = y + 44
+        for i, line in enumerate([l for l in (self.l2, self.l3, self.l4) if l]):
+            f = QFont(QApplication.font()); f.setBold(False); f.setPixelSize(13 if i == 0 else 12); p.setFont(f)
+            c = QColor(txt); c.setAlpha(235 if i == 0 else 160); p.setPen(c)
+            el = Qt.ElideLeft if line.startswith("Saved to") else Qt.ElideRight
+            p.drawText(QRectF(tx, yy, tw, 18), Qt.AlignVCenter | Qt.AlignLeft, p.fontMetrics().elidedText(line, el, int(tw))); yy += 18
+        bx, by, bw = x + 18, y + H - 11, W - 36
+        p.setPen(Qt.NoPen); p.setBrush(QColor(255, 255, 255, 30)); p.drawRoundedRect(QRectF(bx, by, bw, 3), 1.5, 1.5)
+        fw = bw * max(0.0, 1.0 - self.bar)
+        if fw > 1:
+            bg = QLinearGradient(bx, 0, bx + bw, 0); bg.setColorAt(0, ca); bg.setColorAt(1, cb); p.setBrush(QBrush(bg)); p.drawRoundedRect(QRectF(bx, by, fw, 3), 1.5, 1.5)
+        p.end()
+
+class ToastManager(QObject):
+    """Decides when a popup is shown, makes the thumbnail off the main thread, then shows it on the main thread."""
+    ready = Signal(object)
+    def __init__(self, bus):
+        super().__init__(); self.bus = bus; self.toast = None; self.ready.connect(self._show)
+        bus.clip_saved.connect(self.on_saved); bus.storage_full.connect(self.on_full)
+
+    def on_saved(self, path):
+        if not path or not CFG.get("toast_on", True): return
+        if clip_event(Path(path).stem) and not CFG.get("auto_sound"): return   # auto clips only pop up if you asked for it
+        threading.Thread(target=self._prepare, args=(path,), daemon=True).start()
+
+    def on_full(self):
+        if not CFG.get("toast_on", True): return
+        self.ready.emit(dict(title="Storage full", l2="New clips are paused", l3=f"Limit reached: {CFG['storage_limit_gb']:g} GB", l4="Delete clips or raise the limit in Settings", kind="warn"))
+
+    def preview(self, pos=None, secs=None):
+        files = []
+        try: files = sorted(clips_dir().glob("clip_*.mp4"), key=lambda f: f.stat().st_mtime)
+        except OSError: pass
+        if files: threading.Thread(target=self._prepare, args=(str(files[-1]),), kwargs=dict(pos=pos, secs=secs), daemon=True).start()
+        else: self.ready.emit(dict(title="Clip saved", l2="Your game", l3="1:00  \u00b7  12 MB", l4="Saved to " + self._where(), pos=pos, secs=secs))
+
+    @staticmethod
+    def _where():
+        try: return os.sep.join(Path(clips_dir()).parts[-2:])
+        except Exception: return "your clips folder"
+
+    def _prepare(self, path, **over):
+        try:
+            f = Path(path); jpg, dur = make_thumb(f); ev = clip_event(f.stem); _, game = parse_clip(f.stem)
+            try: size = f.stat().st_size
+            except OSError: size = 0
+            l3 = "  \u00b7  ".join(x for x in ((f"{int(dur // 60)}:{int(dur % 60):02d}" if dur else ""), (fmt_size(size) if size else "")) if x)
+            info = dict(title="Auto-clip saved" if ev else "Clip saved", l2=game or "", l3=l3, l4="Saved to " + self._where(), jpg=jpg, badge=ev, dur=dur); info.update(over)
+            self.ready.emit(info)
+        except Exception as e: print("popup error:", e, flush=True)
+
+    def _show(self, info):
+        try:
+            if self.toast is None: self.toast = ClipToast()
+            self.toast.popup(**info)
+        except Exception as e: print("popup error:", e, flush=True)
 
 class StorageRing(QWidget):
     def __init__(self):
@@ -1943,7 +2160,7 @@ def main():
         except OSError:
             if attempt >= (29 if "--updated" in sys.argv else 0): msgbox("Clipstar is already running (check the system tray)."); return 0
             time.sleep(0.5)
-    bus = Bus(); rec = Recorder(bus); icon = make_icon(); ensure_sounds()
+    bus = Bus(); rec = Recorder(bus); icon = make_icon(); ensure_sounds(); bus.toaster = ToastManager(bus)
     win = MainWindow(bus, rec, icon, app)
     tray = QSystemTrayIcon(icon, app); tray.setToolTip("Clipstar"); win.tray = tray
     menu = QMenu()
@@ -1955,11 +2172,9 @@ def main():
     tray.setContextMenu(menu)
     tray.activated.connect(lambda r: (win.show(), win.activateWindow()) if r in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick) else None)
     tray.show()
-    bus.storage_full.connect(lambda: tray.showMessage("Storage full", f"Clipstar reached your {CFG['storage_limit_gb']:g} GB limit, so new clips are paused. "
+    bus.storage_full.connect(lambda: None if CFG.get("toast_on", True) else tray.showMessage("Storage full", f"Clipstar reached your {CFG['storage_limit_gb']:g} GB limit, so new clips are paused. "
                                                       "Delete some clips or raise the limit in Settings.", QSystemTrayIcon.Warning, 6000))
     bus.toast.connect(lambda t: tray.showMessage("Clipstar", t, QSystemTrayIcon.Information, 2000))
-    bus.clip_saved.connect(lambda p: tray.showMessage("Clip saved", Path(p).name, QSystemTrayIcon.Information, 2500)
-                           if p and (not clip_event(Path(p).stem) or CFG.get("auto_sound")) else None)
     if not register_hotkey(rec):
         tray.showMessage("Clipstar", f"Couldn't register the {CFG['hotkey'].upper()} hotkey. Try another key in Settings.", QSystemTrayIcon.Warning, 6000)
     rec.start(); rec.ensure_gsi()

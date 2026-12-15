@@ -1,7 +1,7 @@
 {
-  "version": "1.1.0",
-  "notes": "Auto-clip (beta): Clipstar can now save clips by itself in CS2. In Settings pick which moments to clip: kills, headshots, double/triple/quad kills, aces, quick kills, sniper and knife kills, round wins, close rounds and MVPs. Moments close together join into one clip, and clips show a badge (ACE, 3K, QUICK...). Press Set up CS2 link once, then restart CS2. There is a Test auto-clip button. Also: a safer CS2 listener.",
-  "file": "releases/clipstar-1.1.0.py",
-  "sha256": "8b14b25703d1eb8731a18fe59b454f4c7234a06c9d9e9f77e82132b7bca60b56",
+  "version": "1.1.1",
+  "notes": "New: a popup with the clip's thumbnail, game, length and save folder slides in when a clip is saved, then fades out. It uses your theme's colours, ignores clicks, never steals focus and is kept out of your recordings. Choose the corner and how long it stays in Settings (Preview popup button there). Storage-full warnings use the same popup. Also includes CS2 auto-clip (beta).",
+  "file": "releases/clipstar-1.1.1.py",
+  "sha256": "76619dd5f55ae8bd5c362829f2ba83ce7a5ef39dcc62aa49635899c01511294c",
   "min_launcher": 1
 }
