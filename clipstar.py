@@ -29,7 +29,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
 
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.1.0"
 DEFAULT_UPDATE_REPO = "plonkermanyawalley-dotcom/clipstar-updates-"          # "owner/repo" on GitHub
 FROZEN = getattr(sys, "frozen", False)
 APP_DIR = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent
@@ -46,7 +46,7 @@ DEFAULTS = {
     "hotkey": "f8", "clip_seconds": 60, "fps": 60, "width": 1280, "height": 960,
     "encoder": "h264_nvenc", "bitrate": "12M", "monitor": 0,
     "system_audio": "__default__", "mic_audio": None, "system_volume": 1.0, "mic_volume": 1.0,
-    "record_mode": "auto", "app_list": ["cs2.exe"], "game_names": {}, "steam_detect": True, "update_repo": "", "auto_update": True, "storage_limit_gb": 50.0, "when_full": "stop", "sound_volume": 0.7, "clips_dir": str(Path.home() / "Videos" / "clipstar"),
+    "record_mode": "auto", "app_list": ["cs2.exe"], "game_names": {}, "steam_detect": True, "update_repo": "", "auto_update": True, "auto_clip": False, "auto_events": ["multi3", "multi4", "ace", "quick"], "auto_pre": 12, "auto_post": 6, "quick_n": 3, "quick_window": 8, "auto_sound": False, "gsi_token": "", "storage_limit_gb": 50.0, "when_full": "stop", "sound_volume": 0.7, "clips_dir": str(Path.home() / "Videos" / "clipstar"),
     "beep": True, "theme": "Clipstar",
 }
 def load_config():
@@ -140,6 +140,7 @@ def stylesheet_glass(t, solid=False):
     QLineEdit#search{{border-radius:16px;padding:7px 14px}}
     #clipcard{{background:{card};border:1px solid {edge};border-radius:15px}}
     #clipcard:hover{{border:1px solid {rgba(a, .65)}}}
+    #badge{{background:{a};color:#10131a;border-radius:9px;padding:2px 9px;font-weight:bold;font-size:11px}}
     #cardtitle{{font-weight:bold;font-size:14px}} #meta{{color:#98a0b0;font-size:12px}}
     #section{{font-size:17px;font-weight:bold;padding-top:6px}}
     QPushButton#flat{{padding:6px 12px;border-radius:9px}}
@@ -458,7 +459,12 @@ def parse_clip(stem):
     if not m: return stem, None
     try: label = time.strftime("%d %b   %H:%M:%S", time.strptime(m.group(1), "%Y%m%d_%H%M%S"))
     except ValueError: label = stem
-    return label, m.group(2)
+    game = next((x for x in (m.group(2) or "").split("__") if x and not x.startswith("ev-")), None)
+    return label, game
+
+def clip_event(stem):
+    """The auto-clip badge (ACE, 3K, ...) stored in a clip's file name, or None."""
+    m = re.search(r"__ev-([A-Z0-9]+)$", stem); return m.group(1) if m else None
 
 
 GB = 1024 ** 3
@@ -536,6 +542,169 @@ def play_sound(name):
     if not winsound: return
     try: winsound.PlaySound(str(SOUND_DIR / f"{name}.wav"), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
     except Exception as e: print("play error:", e)
+
+# --- Auto-clip: CS2 Game State Integration (Valve's official feed) -> moments -> clips ---
+AUTO_MAX = 150                      # longest auto clip in seconds
+GSI_PORT = 47654
+GSI_CFG_NAME = "gamestate_integration_clipstar.cfg"
+AUTO_EVENTS = [   # key, what you see in Settings, badge on the clip
+    ("kill", "Every kill", "KILL"), ("headshot", "Headshot kills", "HS"),
+    ("multi2", "2K - two kills in a round", "2K"), ("multi3", "3K - three kills in a round", "3K"),
+    ("multi4", "4K - four kills in a round", "4K"), ("ace", "Ace - five kills in a round", "ACE"),
+    ("quick", "Quick kills (you set how many, and how fast)", "QUICK"), ("sniper", "Sniper rifle kills", "AWP"),
+    ("knife", "Knife or Zeus kills", "KNIFE"), ("round_win", "Rounds your team wins", "ROUND"),
+    ("close", "Close call - won a round on 20 HP or less", "CLOSE"), ("mvp", "Round MVP", "MVP"),
+]
+BADGE_OF = {k: b for k, _, b in AUTO_EVENTS}; BADGE_OF["test"] = "TEST"
+BADGE_ORDER = ["ACE", "4K", "3K", "QUICK", "CLOSE", "2K", "KNIFE", "AWP", "MVP", "HS", "ROUND", "KILL", "TEST"]
+
+def best_badge(keys):
+    bs = [BADGE_OF.get(k) for k in keys if BADGE_OF.get(k)]
+    return min(bs, key=lambda b: BADGE_ORDER.index(b)) if bs else None
+
+def steam_library_dirs():
+    out, seen, root = [], set(), steam_root()
+    if not root: return out
+    cand = [root / "steamapps"]
+    try:
+        for v in parse_vdf((root / "steamapps" / "libraryfolders.vdf").read_text(encoding="utf-8", errors="ignore")).get("libraryfolders", {}).values():
+            if isinstance(v, dict) and v.get("path"): cand.append(Path(v["path"]) / "steamapps")
+    except OSError: pass
+    for c in cand:
+        k = os.path.normcase(os.path.normpath(str(c)))
+        if k not in seen: seen.add(k); out.append(c)
+    return out
+
+def cs2_cfg_dir():
+    """<CS2 install>/game/csgo/cfg, found through the Steam libraries (appid 730)."""
+    for lib in steam_library_dirs():
+        mf = lib / "appmanifest_730.acf"
+        if not mf.exists(): continue
+        try: inst = parse_vdf(mf.read_text(encoding="utf-8", errors="ignore")).get("AppState", {}).get("installdir")
+        except OSError: continue
+        d = lib / "common" / inst / "game" / "csgo" / "cfg" if inst else None
+        if d and d.is_dir(): return d
+    return None
+
+def cs2_cfg_text(token):
+    return ('"Clipstar"\n{\n\t"uri" "http://127.0.0.1:%d"\n\t"timeout" "5.0"\n\t"buffer" "0.05"\n\t"throttle" "0.1"\n\t"heartbeat" "15.0"\n'
+            '\t"auth"\n\t{\n\t\t"token" "%s"\n\t}\n\t"data"\n\t{\n\t\t"provider" "1"\n\t\t"map" "1"\n\t\t"round" "1"\n\t\t"player_id" "1"\n'
+            '\t\t"player_state" "1"\n\t\t"player_weapons" "1"\n\t\t"player_match_stats" "1"\n\t}\n}\n') % (GSI_PORT, token)
+
+def link_cs2():
+    """Write the one small config file that makes CS2 send its events to Clipstar. Returns (ok, message)."""
+    d = cs2_cfg_dir()
+    if not d: return False, "Couldn't find Counter-Strike 2 in your Steam libraries."
+    if not CFG.get("gsi_token"): CFG["gsi_token"] = os.urandom(16).hex(); save_config()
+    try: (d / GSI_CFG_NAME).write_text(cs2_cfg_text(CFG["gsi_token"]), encoding="utf-8")
+    except OSError as e: return False, f"Couldn't write the link file ({e})."
+    return True, "CS2 is linked. If CS2 is open right now, restart it once."
+
+def cs2_linked():
+    d = cs2_cfg_dir()
+    try: return bool(d and CFG.get("gsi_token") and CFG["gsi_token"] in (d / GSI_CFG_NAME).read_text(encoding="utf-8"))
+    except OSError: return False
+
+class CS2Events:
+    """Turns CS2 Game State Integration snapshots into moments (kills, multi-kills, round wins...) by comparing each one with the last."""
+    def __init__(self, emit, clock=time.monotonic): self.emit, self.clock = emit, clock; self.reset()
+    def reset(self):
+        self.kills = self.hs = self.mvps = None; self.rk = 0; self.round_phase = None; self.team = None; self.kill_times = deque(maxlen=12)
+
+    def feed(self, d):
+        prov, ply, rnd, mp = d.get("provider") or {}, d.get("player") or {}, d.get("round") or {}, d.get("map") or {}
+        if not mp: self.reset(); return                       # main menu / between matches: forget the old match
+        mine = bool(ply) and str(ply.get("steamid", "")) == str(prov.get("steamid", "x")) and ply.get("activity", "playing") == "playing"
+        state = ply.get("state") or {} if mine else {}
+        if mine:
+            if ply.get("team"): self.team = ply["team"]
+            self._player(ply, state, ply.get("match_stats") or {}, mp.get("phase") == "warmup")
+        self._round(rnd, state, mine)
+
+    def _player(self, ply, state, ms, warm):
+        k, rk, hs = ms.get("kills"), state.get("round_kills"), state.get("round_killhs")
+        if k is not None:
+            if self.kills is None or k < self.kills: self.kills = k                   # first snapshot, or a new match: just sync
+            elif k > self.kills:
+                if not warm:
+                    weapon = next((w for w in (ply.get("weapons") or {}).values() if w.get("state") == "active"), {})
+                    typ, name = weapon.get("type", ""), weapon.get("name", "")
+                    new_hs = max(0, hs - self.hs) if hs is not None and self.hs is not None else 0
+                    qn, qw = int(CFG.get("quick_n", 3)), float(CFG.get("quick_window", 8))
+                    for i in range(k - self.kills):
+                        now = self.clock(); self.kill_times.append(now); self.emit("kill")
+                        if i < new_hs: self.emit("headshot")
+                        if typ == "SniperRifle": self.emit("sniper")
+                        if typ == "Knife" or name == "weapon_taser": self.emit("knife")
+                        if len([t for t in self.kill_times if now - t <= qw]) >= qn: self.emit("quick")
+                    if rk is not None:
+                        for v in range(self.rk + 1, rk + 1):
+                            ev = {2: "multi2", 3: "multi3", 4: "multi4"}.get(v) or ("ace" if v >= 5 else None)
+                            if ev: self.emit(ev)
+                self.kills = k
+        if rk is not None: self.rk = rk
+        if hs is not None: self.hs = hs
+        mv = ms.get("mvps")
+        if mv is not None:
+            if self.mvps is not None and mv > self.mvps: self.emit("mvp")
+            self.mvps = mv
+
+    def _round(self, rnd, state, mine):
+        ph = rnd.get("phase")
+        if ph == "over" and self.round_phase != "over" and self.team and rnd.get("win_team") == self.team:
+            self.emit("round_win")
+            hp = state.get("health") if mine else None
+            if hp is not None and 0 < hp <= 20: self.emit("close")
+        if ph: self.round_phase = ph
+
+class GSIServer:
+    """A tiny local web listener (127.0.0.1 only) that CS2 posts its game state to. Plain sockets, so no extra modules are needed."""
+    def __init__(self, handler, token): self.handler, self.token, self.sock, self.running = handler, token, None, False
+    def start(self):
+        if self.running: return True
+        try:
+            self.sock = socket.socket()
+            if os.name != "nt": self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # on Windows this would let other programs share the port
+            self.sock.bind(("127.0.0.1", GSI_PORT)); self.sock.listen(8); self.sock.settimeout(1.0)
+        except OSError as e: print("gsi server error:", e, flush=True); self.sock = None; return False
+        self.running = True; threading.Thread(target=self.serve, daemon=True).start(); return True
+    def stop(self):
+        self.running = False
+        try: self.sock.shutdown(socket.SHUT_RDWR)   # wakes a blocked accept() (close() alone doesn't on Linux/macOS)
+        except Exception: pass
+        try: self.sock.close()
+        except Exception: pass
+    def serve(self):
+        while self.running:
+            try: conn, _ = self.sock.accept()
+            except socket.timeout: continue
+            except OSError: break
+            threading.Thread(target=self.handle, args=(conn,), daemon=True).start()
+    def handle(self, conn):
+        try:
+            conn.settimeout(3); buf = b""
+            while b"\r\n\r\n" not in buf and len(buf) < 65536:
+                chunk = conn.recv(8192)
+                if not chunk: break
+                buf += chunk
+            head, _, body = buf.partition(b"\r\n\r\n")
+            heads = head.decode("latin-1").lower()
+            if "expect: 100-continue" in heads: conn.sendall(b"HTTP/1.1 100 Continue\r\n\r\n")
+            m = re.search(r"content-length:\s*(\d+)", heads); need = min(int(m.group(1)), 2_000_000) if m else 0
+            while len(body) < need:
+                chunk = conn.recv(65536)
+                if not chunk: break
+                body += chunk
+            try: d = json.loads(body.decode("utf-8", "ignore") or "{}"); ok = isinstance(d, dict) and (d.get("auth") or {}).get("token") == self.token
+            except ValueError: d, ok = {}, False
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" if ok else b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            if ok:
+                try: self.handler(d)
+                except Exception as e: print("gsi handler error:", e, flush=True)
+        except OSError: pass
+        finally:
+            try: conn.close()
+            except OSError: pass
 
 # --- Updates: a tiny manifest (latest.json) + the new clipstar.py, fetched over https and checksum-verified ---
 def ver_tuple(v): return tuple(int(x) for x in re.findall(r"\d+", str(v))[:4]) or (0,)
@@ -919,6 +1088,8 @@ class Recorder:
         self.quit, self.restart_req, self.last_status, self.last_hit = threading.Event(), False, "", 0.0
         self.game_exe, self.game_shown = None, ""
         self.fail_count, self.started, self.log_start = 0, 0.0, 0
+        self.auto_pending, self.auto_lock, self.gsi_lock, self.gsi = None, threading.Lock(), threading.Lock(), None
+        self.tracker = CS2Events(self.auto_event)
 
     def build_cmd(self, with_audio):
         c, fps, enc = CFG, int(CFG["fps"]), CFG["encoder"]
@@ -994,20 +1165,57 @@ class Recorder:
         self.bus.storage_full.emit()
         return False
 
-    def save_clip(self):
+    def ensure_gsi(self):
+        """Start the CS2 listener once auto-clip is on."""
+        if not CFG.get("auto_clip") or self.gsi: return
+        if not CFG.get("gsi_token"): CFG["gsi_token"] = os.urandom(16).hex(); save_config()
+        g = GSIServer(self.gsi_feed, CFG["gsi_token"])
+        if g.start(): self.gsi = g; print("CS2 listener on port", GSI_PORT, flush=True)
+
+    def gsi_feed(self, d):
+        with self.gsi_lock: self.tracker.feed(d)
+
+    def auto_event(self, key, force=False):
+        """A moment happened. Moments that follow each other join into one clip."""
+        if not force and (not CFG.get("auto_clip") or key not in CFG.get("auto_events", [])): return
+        if not self.proc: return
+        now = time.monotonic()
+        with self.auto_lock:
+            if self.auto_pending: self.auto_pending["last"] = now; self.auto_pending["keys"].append(key)
+            else: self.auto_pending = {"first": now, "last": now, "keys": [key]}
+        print("moment:", key, flush=True)
+
+    def auto_tick(self):
+        with self.auto_lock:
+            p = self.auto_pending
+            if not p: return
+            now = time.monotonic()
+            pre = min(40, max(3, int(CFG.get("auto_pre", 12)))); post = min(30, max(2, int(CFG.get("auto_post", 6))))
+            if now < p["last"] + post + SEG + 0.5 and now - p["first"] + pre + SEG < AUTO_MAX: return   # still inside the "after" window
+            self.auto_pending = None
+        self.save_clip(seconds=min(AUTO_MAX, max(pre + 4, now - p["first"] + pre)), event=best_badge(p["keys"]))
+
+    def auto_loop(self):
+        while not self.quit.is_set():
+            try: self.auto_tick()
+            except Exception as e: print("auto-clip error:", e, flush=True)
+            time.sleep(0.4)
+
+    def save_clip(self, seconds=None, event=None):
         if not self.proc: return
         if not self.storage_ok(): return
-        segs = segments()[:-1][-(int(CFG["clip_seconds"]) // SEG):]  # skip the segment still being written
+        n = max(1, math.ceil((seconds or int(CFG["clip_seconds"])) / SEG))
+        segs = segments()[:-1][-n:]  # skip the segment still being written
         if not segs: return
         lst = BUFFER_DIR / "list.txt"
         lst.write_text("".join(f"file '{Path(s).as_posix()}'\n" for s in segs))
         tag = safe_tag(self.game_shown)
-        out = clips_dir() / (time.strftime("clip_%Y%m%d_%H%M%S") + (f"__{tag}" if tag else "") + ".mp4")
+        out = clips_dir() / (time.strftime("clip_%Y%m%d_%H%M%S") + (f"__{tag}" if tag else "") + (f"__ev-{event}" if event else "") + ".mp4")
         subprocess.run([FFMPEG, "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(lst),
                         "-c", "copy", "-movflags", "+faststart", str(out)], creationflags=NOWIN, stderr=LOG)
         if out.exists():
             print("saved", out, flush=True)
-            if CFG["beep"]: play_sound("clip")
+            if CFG["beep"] and (not event or CFG.get("auto_sound")): play_sound("clip")
             self.bus.clip_saved.emit(str(out))
 
     def wanted(self):
@@ -1063,15 +1271,19 @@ class Recorder:
     def cleanup(self):
         while not self.quit.is_set():
             time.sleep(SEG)
-            for f in segments()[:-(int(CFG["clip_seconds"]) // SEG + 5)]:
+            keep = max(int(CFG["clip_seconds"]), AUTO_MAX if CFG.get("auto_clip") else 0)     # auto clips need a longer buffer
+            for f in segments()[:-(keep // SEG + 5)]:
                 try: os.remove(f)
                 except OSError: pass
 
     def start(self):
         threading.Thread(target=self.loop, daemon=True).start()
         threading.Thread(target=self.cleanup, daemon=True).start()
+        threading.Thread(target=self.auto_loop, daemon=True).start()
     def restart(self): self.restart_req = True
-    def shutdown(self): self.quit.set(); self.stop_ffmpeg()
+    def shutdown(self):
+        self.quit.set(); self.stop_ffmpeg()
+        if self.gsi: self.gsi.stop()
 
 HK_HANDLE = None
 def register_hotkey(rec):
@@ -1138,6 +1350,8 @@ class ClipCard(QFrame):
         st = Path(path).stat(); self.mtime, self.size = st.st_mtime, st.st_size
         self.thumb = ClickLabel(); self.thumb.setFixedSize(THUMB_W, THUMB_H); self.thumb.clicked.connect(lambda: self.watch.emit(self.path))
         self.title = QLabel(game or "Clip"); self.title.setObjectName("cardtitle")
+        ev = clip_event(Path(path).stem)
+        if ev: self.badge = QLabel(ev, self.thumb); self.badge.setObjectName("badge"); self.badge.move(8, 8); self.badge.adjustSize()
         self.meta = QLabel(""); self.meta.setObjectName("meta")
         copy = QPushButton("Copy clip"); copy.setObjectName("flat"); copy.clicked.connect(self.copy_clip)
         folder = QPushButton("Folder"); folder.setObjectName("flat"); folder.clicked.connect(self.show_folder)
@@ -1357,6 +1571,28 @@ class SettingsPage(QWidget):
             n = QLabel("Audio capture library not installed - clips will have no sound."); n.setObjectName("hint"); form.addRow(n)
         form.addRow("Game / system audio", self.sysdev); form.addRow("  Volume", self.sysvol)
         form.addRow("Microphone", self.micdev); form.addRow("  Volume", self.micvol); form.addRow("", refresh)
+        form.addRow(head("AUTO-CLIP  (CS2)"))
+        self.auto_on = QCheckBox("Automatically save a clip when one of these moments happens"); self.auto_on.setChecked(bool(CFG.get("auto_clip", False)))
+        self.cs2_lbl = QLabel(""); self.cs2_lbl.setObjectName("hint"); self.cs2_lbl.setWordWrap(True)
+        self.cs2_btn = QPushButton("Set up CS2 link"); self.cs2_btn.clicked.connect(self.setup_cs2)
+        self.test_btn = QPushButton("Test auto-clip"); self.test_btn.clicked.connect(self.test_auto)
+        link_row = QHBoxLayout(); link_row.addWidget(self.cs2_btn); link_row.addWidget(self.test_btn); link_row.addStretch()
+        evw = QWidget(); evg = QGridLayout(evw); evg.setContentsMargins(0, 0, 0, 0); evg.setHorizontalSpacing(26); evg.setVerticalSpacing(6)
+        self.ev_boxes = {}
+        for i, (key, label, badge) in enumerate(AUTO_EVENTS):
+            cb = QCheckBox(label); cb.setChecked(key in CFG.get("auto_events", [])); self.ev_boxes[key] = cb; evg.addWidget(cb, i // 2, i % 2)
+        self.a_pre = QSpinBox(); self.a_pre.setRange(3, 40); self.a_pre.setSuffix(" s before"); self.a_pre.setValue(int(CFG.get("auto_pre", 12)))
+        self.a_post = QSpinBox(); self.a_post.setRange(2, 30); self.a_post.setSuffix(" s after"); self.a_post.setValue(int(CFG.get("auto_post", 6)))
+        trow = QHBoxLayout(); trow.addWidget(self.a_pre); trow.addWidget(self.a_post); trow.addStretch()
+        self.q_n = QSpinBox(); self.q_n.setRange(2, 5); self.q_n.setSuffix(" kills"); self.q_n.setValue(int(CFG.get("quick_n", 3)))
+        self.q_win = QSpinBox(); self.q_win.setRange(3, 20); self.q_win.setSuffix(" seconds"); self.q_win.setValue(int(CFG.get("quick_window", 8)))
+        qrow = QHBoxLayout(); qrow.addWidget(self.q_n); qrow.addWidget(QLabel("within")); qrow.addWidget(self.q_win); qrow.addStretch()
+        self.a_sound = QCheckBox("Play a sound and show a popup when an auto clip is saved"); self.a_sound.setChecked(bool(CFG.get("auto_sound", False)))
+        ahint = QLabel("Moments that follow each other join into one clip. Auto clips get a badge in the gallery and count towards your storage limit. "
+                       "Press Save & apply before using Test auto-clip.")
+        ahint.setObjectName("hint"); ahint.setWordWrap(True)
+        form.addRow("", self.auto_on); form.addRow("CS2 link", link_row); form.addRow("", self.cs2_lbl); form.addRow("Save a clip for", evw)
+        form.addRow("Clip around the moment", trow); form.addRow("Quick kills means", qrow); form.addRow("", self.a_sound); form.addRow("", ahint)
         form.addRow(head("STORAGE & SOUND"))
         form.addRow("Max storage for clips", self.limit_row); form.addRow("When it's full", self.whenfull); form.addRow("", self.store_lbl)
         form.addRow("", self.beep); form.addRow("  Sound volume", self.sound_row)
@@ -1381,7 +1617,7 @@ class SettingsPage(QWidget):
         il = QVBoxLayout(inner); il.setContentsMargins(28, 22, 28, 22); il.addLayout(form); il.addLayout(bar); il.addStretch()
         sc = QScrollArea(); sc.setWidgetResizable(True); sc.setWidget(inner)
         QVBoxLayout(self).addWidget(sc)
-        self.fill_audio(); self.scan_apps(); self.on_mode(); self.update_steam_lbl()
+        self.fill_audio(); self.scan_apps(); self.on_mode(); self.update_steam_lbl(); self.update_cs2_lbl()
         self.secs.valueChanged.connect(self.update_buf); self.qual.currentIndexChanged.connect(self.update_buf); self.update_buf()
 
     def check_updates(self):
@@ -1425,6 +1661,19 @@ class SettingsPage(QWidget):
         try: restart_app()
         except OSError as e: self.upd_lbl.setText(f"Installed, but couldn't restart automatically ({e}). Quit and reopen Clipstar."); return
         self.rec.shutdown(); QApplication.quit()
+
+    def update_cs2_lbl(self):
+        if not cs2_cfg_dir(): self.cs2_lbl.setText("Counter-Strike 2 wasn't found in your Steam libraries.")
+        elif cs2_linked(): self.cs2_lbl.setText("CS2 is linked. If CS2 was open when you linked it, restart the game once.")
+        else: self.cs2_lbl.setText("Not linked yet. Click Set up CS2 link - it adds one small file to your CS2 folder (Valve's official game-state feature).")
+
+    def setup_cs2(self):
+        ok, msg = link_cs2(); self.cs2_lbl.setText(msg)
+        if ok: self.update_cs2_lbl(); self.cs2_lbl.setText(msg)
+
+    def test_auto(self):
+        if not self.rec.proc: self.bus.toast.emit("Start a game first (or set What to record to Always), then press Test auto-clip"); return
+        self.rec.auto_event("test", force=True); self.bus.toast.emit("Test moment captured - the clip appears in the gallery in a few seconds")
 
     def update_buf(self):
         mbps = int(str(self.qual.currentData()).rstrip("M")); mb = int(mbps * self.secs.value() / 8)
@@ -1498,11 +1747,14 @@ class SettingsPage(QWidget):
                    steam_detect=self.steam.isChecked(), beep=self.beep.isChecked(), sound_volume=self.svol.value() / 100, when_full=self.whenfull.currentData(),
                    storage_limit_gb=(0.0 if self.nolimit.isChecked() else float(self.limit.value())),
                    clips_dir=self.folder.text(), theme=self.theme.currentData(),
-                   update_repo=self.repo.text().strip(), auto_update=self.autoupd.isChecked())
+                   update_repo=self.repo.text().strip(), auto_update=self.autoupd.isChecked(),
+                   auto_clip=self.auto_on.isChecked(), auto_events=[k for k, cb in self.ev_boxes.items() if cb.isChecked()],
+                   auto_pre=self.a_pre.value(), auto_post=self.a_post.value(), quick_n=self.q_n.value(), quick_window=self.q_win.value(),
+                   auto_sound=self.a_sound.isChecked())
         NAME_CACHE.clear(); save_config(); clips_dir(); ensure_sounds()
         try: set_startup(self.start.isChecked())
         except OSError as e: print("startup error:", e)
-        ok = register_hotkey(self.rec); self.rec.restart()
+        ok = register_hotkey(self.rec); self.rec.ensure_gsi(); self.rec.restart()
         self.msg.setText("Saved - recorder restarting." if ok else "Saved, but that hotkey is invalid.")
         self.store_lbl.setText(f"Currently using {fmt_size(storage_used())}")
         self.bus.clip_saved.emit(""); self.bus.settings_changed.emit()
@@ -1706,10 +1958,11 @@ def main():
     bus.storage_full.connect(lambda: tray.showMessage("Storage full", f"Clipstar reached your {CFG['storage_limit_gb']:g} GB limit, so new clips are paused. "
                                                       "Delete some clips or raise the limit in Settings.", QSystemTrayIcon.Warning, 6000))
     bus.toast.connect(lambda t: tray.showMessage("Clipstar", t, QSystemTrayIcon.Information, 2000))
-    bus.clip_saved.connect(lambda p: tray.showMessage("Clip saved", Path(p).name, QSystemTrayIcon.Information, 2500) if p else None)
+    bus.clip_saved.connect(lambda p: tray.showMessage("Clip saved", Path(p).name, QSystemTrayIcon.Information, 2500)
+                           if p and (not clip_event(Path(p).stem) or CFG.get("auto_sound")) else None)
     if not register_hotkey(rec):
         tray.showMessage("Clipstar", f"Couldn't register the {CFG['hotkey'].upper()} hotkey. Try another key in Settings.", QSystemTrayIcon.Warning, 6000)
-    rec.start()
+    rec.start(); rec.ensure_gsi()
     if "--minimized" not in sys.argv: win.show()
     QTimer.singleShot(20000, confirm_boot)
     rb = UPD_DIR / "rollback.txt"
