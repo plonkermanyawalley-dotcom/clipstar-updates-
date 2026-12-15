@@ -1,7 +1,7 @@
 {
-  "version": "1.0.0",
-  "notes": "First published version.",
+  "version": "1.0.1",
+  "notes": "New Clipstar logo in the tray and window.",
   "file": "clipstar.py",
-  "sha256": "31b33f2265cef78dcc98f6d38a03f1569772f81a550803be15524d836d00fa10",
+  "sha256": "dadfef5aff2712d65f3da1e5bbcd41621350f2072537c07459492d890ecc6674",
   "min_launcher": 1
 }

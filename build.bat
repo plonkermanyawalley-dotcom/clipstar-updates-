@@ -15,7 +15,9 @@ powershell -NoProfile -Command "Invoke-WebRequest 'https://www.gyan.dev/ffmpeg/b
 if not exist ffmpeg.exe goto err
 :havefmpeg
 
-python -m PyInstaller --noconfirm --onedir --noconsole --name Clipstar --add-data "clipstar.py;." launcher.py
+set ICONARG=
+if exist clipstar.ico set ICONARG=--icon clipstar.ico
+python -m PyInstaller --noconfirm --onedir --noconsole --name Clipstar %ICONARG% --add-data "clipstar.py;." launcher.py
 if errorlevel 1 goto err
 copy /y ffmpeg.exe dist\Clipstar\ffmpeg.exe >nul
 
