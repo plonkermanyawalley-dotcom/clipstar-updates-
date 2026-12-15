@@ -1,7 +1,7 @@
 {
-  "version": "1.0.1",
-  "notes": "New Clipstar logo in the tray and window.",
-  "file": "releases/clipstar-1.0.1.py",
-  "sha256": "dadfef5aff2712d65f3da1e5bbcd41621350f2072537c07459492d890ecc6674",
+  "version": "1.0.2",
+  "notes": "New viewfinder-star logo, clearer update error message.",
+  "file": "releases/clipstar-1.0.2.py",
+  "sha256": "392553cfbfae2fc5a297046c60138a912ab18390959f8bd8496d43f7724af9ef",
   "min_launcher": 1
 }
