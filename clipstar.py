@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
 
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.4.1"
 DEFAULT_UPDATE_REPO = "plonkermanyawalley-dotcom/clipstar-updates-"          # "owner/repo" on GitHub
 FROZEN = getattr(sys, "frozen", False)
 APP_DIR = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent
@@ -2241,11 +2241,22 @@ class Grip(QWidget):
     def mouseReleaseEvent(self, e): self.tok = None
 
 class EdgeFrame(QWidget):
-    """A one-pixel outline around the whole window, so a window without a frame still has a visible edge."""
-    def __init__(self, win): super().__init__(win); self.setAttribute(Qt.WA_TransparentForMouseEvents)
-    def resizeEvent(self, e):
-        super().resizeEvent(e); r = self.rect(); self.setMask(QRegion(r).subtracted(QRegion(r.adjusted(1, 1, -1, -1))))
-    def paintEvent(self, e): p = QPainter(self); p.fillRect(self.rect(), QColor(255, 255, 255, 46)); p.end()
+    """A one-pixel outline around the whole window (following its rounded corners), so a window without a frame still has a visible edge."""
+    def __init__(self, win): super().__init__(win); self.radius = 0; self.setAttribute(Qt.WA_TransparentForMouseEvents)
+    def set_radius(self, r): self.radius = r; self.remask(); self.update()
+    def remask(self):                                   # only the thin band along the edge belongs to this widget, so it never covers the content
+        w, h, r = self.width(), self.height(), self.radius; rect = self.rect()
+        if r <= 0: self.setMask(QRegion(rect).subtracted(QRegion(rect.adjusted(1, 1, -1, -1)))); return
+        def shape(inset, rad):
+            path = QPainterPath(); path.addRoundedRect(QRectF(inset, inset, w - 2 * inset, h - 2 * inset), rad, rad); return QRegion(path.toFillPolygon().toPolygon())
+        self.setMask(shape(-1, r + 1).subtracted(shape(3, max(0, r - 3))))        # a generous band: Qt fills polygon regions about half a pixel off
+    def resizeEvent(self, e): super().resizeEvent(e); self.remask()
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.Antialiasing); p.setPen(QPen(QColor(255, 255, 255, 46), 1)); p.setBrush(Qt.NoBrush)
+        box = QRectF(0.5, 0.5, self.width() - 1, self.height() - 1)
+        if self.radius > 0: p.drawRoundedRect(box, self.radius - 0.5, self.radius - 0.5)
+        else: p.drawRect(box)
+        p.end()
 
 class MainWindow(QWidget):
     def __init__(self, bus, rec, icon, app):
@@ -2324,7 +2335,21 @@ class MainWindow(QWidget):
     def sync_chrome(self):
         mx = self.is_max()
         for gr in self.grips: gr.setVisible(not mx)
-        self.edge.setVisible(not mx); self.btns.update()
+        self.edge.setVisible(not mx); self.btns.update(); self.apply_corners()
+    def apply_corners(self):
+        """Windows 11 rounds the corners of normal windows, but a window without a frame has to ask for it (and gives it up when maximised)."""
+        r = 0
+        if IS_WIN and self.btns is not None:
+            try:
+                import ctypes, ctypes.wintypes
+                pref = ctypes.c_int(1 if self.is_max() else 2)                  # DWMWCP_DONOTROUND / DWMWCP_ROUND
+                ok = ctypes.windll.dwmapi.DwmSetWindowAttribute(ctypes.wintypes.HWND(int(self.winId())), 33, ctypes.byref(pref), 4) == 0     # 33 = DWMWA_WINDOW_CORNER_PREFERENCE
+                r = 8 if ok and not self.is_max() else 0                        # Windows 10 doesn't know the setting: corners stay square there
+            except Exception as ex: print("corner error:", ex, flush=True)
+        if self.edge is not None and self.edge.radius != r: self.edge.set_radius(r)
+    def showEvent(self, e):
+        super().showEvent(e)
+        if self.btns is not None: self.apply_corners()          # also after coming back from the tray, in case Windows made a fresh window
     def is_max(self): return self._max or self.isMaximized()
     def toggle_max(self):
         """Maximise to the screen's usable area (so the taskbar stays visible) or go back to the previous size."""

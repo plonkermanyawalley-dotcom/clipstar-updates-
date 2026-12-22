@@ -1,7 +1,7 @@
 {
-  "version": "1.4.0",
-  "notes": "Themed title bar: Clipstar now draws its own top bar, so your theme or background picture runs right to the top edge. Settings > General > Title bar switches back to the Windows one.",
-  "file": "releases/clipstar-1.4.0.py",
-  "sha256": "c4265cd70a9cea8214e1131819b42a3839e76cb61c3d4ae386013575160cadba",
+  "version": "1.4.1",
+  "notes": "Rounded window corners are back on Windows 11 (the themed title bar window now asks Windows for them; square again when maximised).",
+  "file": "releases/clipstar-1.4.1.py",
+  "sha256": "a4a7583c98ac63e59a078beb06e99f1d1b2a94dc7a33310ac79f0210aeba22c6",
   "min_launcher": 1
 }
