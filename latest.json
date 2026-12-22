@@ -1,7 +1,7 @@
 {
-  "version": "1.3.0",
-  "notes": "Custom background: pick your own picture in Settings, with Dim and Blur sliders. Changes apply instantly.",
-  "file": "releases/clipstar-1.3.0.py",
-  "sha256": "ac026209c99c615441107afcff6ee166be002dd630e1efb48178febee5b1db51",
+  "version": "1.4.0",
+  "notes": "Themed title bar: Clipstar now draws its own top bar, so your theme or background picture runs right to the top edge. Settings > General > Title bar switches back to the Windows one.",
+  "file": "releases/clipstar-1.4.0.py",
+  "sha256": "c4265cd70a9cea8214e1131819b42a3839e76cb61c3d4ae386013575160cadba",
   "min_launcher": 1
 }

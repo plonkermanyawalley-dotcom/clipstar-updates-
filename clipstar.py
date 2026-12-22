@@ -20,8 +20,8 @@ try:
 except ImportError:
     winreg = winsound = None
 from PySide6.QtCore import Qt, QUrl, QSize, Signal, QObject, QEvent, QVariantAnimation, QTimer, QMimeData, QRectF
-from PySide6.QtGui import QIcon, QPixmap, QPainter, QPolygonF, QColor, QFont, QLinearGradient, QPainterPath, QPen, QBrush, QImage
-from PySide6.QtCore import QPointF, QEasingCurve
+from PySide6.QtGui import QIcon, QPixmap, QPainter, QPolygonF, QColor, QFont, QLinearGradient, QPainterPath, QPen, QBrush, QImage, QRegion
+from PySide6.QtCore import QPointF, QEasingCurve, QRect, QPoint
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QLabel,
     QPushButton, QListWidget, QListWidgetItem, QSlider, QComboBox, QSpinBox, QCheckBox, QLineEdit,
     QFormLayout, QScrollArea, QFileDialog, QMessageBox, QSystemTrayIcon, QMenu, QGraphicsDropShadowEffect,
@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
 
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 DEFAULT_UPDATE_REPO = "plonkermanyawalley-dotcom/clipstar-updates-"          # "owner/repo" on GitHub
 FROZEN = getattr(sys, "frozen", False)
 APP_DIR = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent
@@ -47,7 +47,7 @@ DEFAULTS = {
     "hotkey": "f8", "clip_seconds": 60, "fps": 60, "width": 1280, "height": 960,
     "encoder": "h264_nvenc", "bitrate": "12M", "monitor": 0,
     "system_audio": "__default__", "mic_audio": None, "system_volume": 1.0, "mic_volume": 1.0,
-    "record_mode": "auto", "app_list": ["cs2.exe"], "game_names": {}, "steam_detect": True, "update_repo": "", "auto_update": True, "auto_clip": False, "auto_events": ["multi3", "multi4", "ace", "quick"], "auto_pre": 12, "auto_post": 6, "quick_n": 3, "quick_window": 8, "auto_sound": False, "gsi_token": "", "hotkey2": "", "short_seconds": 15, "bg_dim": 45, "bg_blur": 20, "bg_name": "", "toast_on": True, "toast_pos": "bottom-right", "toast_secs": 4, "storage_limit_gb": 50.0, "when_full": "stop", "sound_volume": 0.7, "clips_dir": str(Path.home() / "Videos" / "clipstar"),
+    "record_mode": "auto", "app_list": ["cs2.exe"], "game_names": {}, "steam_detect": True, "update_repo": "", "auto_update": True, "auto_clip": False, "auto_events": ["multi3", "multi4", "ace", "quick"], "auto_pre": 12, "auto_post": 6, "quick_n": 3, "quick_window": 8, "auto_sound": False, "gsi_token": "", "hotkey2": "", "short_seconds": 15, "bg_dim": 45, "bg_blur": 20, "bg_name": "", "native_titlebar": False, "toast_on": True, "toast_pos": "bottom-right", "toast_secs": 4, "storage_limit_gb": 50.0, "when_full": "stop", "sound_volume": 0.7, "clips_dir": str(Path.home() / "Videos" / "clipstar"),
     "beep": True, "theme": "Clipstar",
 }
 def load_config():
@@ -61,6 +61,7 @@ def load_config():
     cfg["clip_seconds"] = max(30, min(180, int(cfg["clip_seconds"])))
     return cfg
 CFG = load_config()
+NATIVE_BAR = bool(CFG.get("native_titlebar", False))      # read once at start: a window's frame can't change while it is open
 def save_config(): CONFIG_FILE.write_text(json.dumps(CFG, indent=2), encoding="utf-8")
 save_config()
 def clips_dir():
@@ -1722,6 +1723,11 @@ class SettingsPage(QWidget):
         self.bg_timer = QTimer(self); self.bg_timer.setSingleShot(True); self.bg_timer.setInterval(140); self.bg_timer.timeout.connect(self.bg_apply); self._bg_reblur = False
         self.bg_dim.valueChanged.connect(lambda v: self.bg_slid("bg_dim", v, self.bg_dim_lbl, False)); self.bg_blur.valueChanged.connect(lambda v: self.bg_slid("bg_blur", v, self.bg_blur_lbl, True))
         self.refresh_bg_ui()
+        self.bar_on = QCheckBox("Use the standard Windows title bar"); self.bar_on.setChecked(NATIVE_BAR)
+        self.bar_restart = QPushButton("Restart now"); self.bar_restart.hide(); self.bar_restart.clicked.connect(self.restart_for_bar)
+        self.bar_lbl = QLabel(""); self.bar_lbl.setObjectName("hint"); self.bar_lbl.setWordWrap(True)
+        tb = QHBoxLayout(); tb.setContentsMargins(0, 0, 0, 0); tb.addWidget(self.bar_on); tb.addWidget(self.bar_restart); tb.addStretch()
+        self.bar_row = QWidget(); self.bar_row.setLayout(tb); self.bar_on.toggled.connect(self.bar_toggled); self.refresh_bar_ui()
         def head(t): l = QLabel(t); l.setObjectName("status"); return l
         form.addRow(head("RECORDING"))
         for lab, w in (("Clip hotkey", self.hk), ("Short-clip hotkey", self.hk2_row), ("Clip length", self.len_row), ("", self.buf_lbl), ("Resolution", self.res), ("Frame rate", self.fps),
@@ -1771,6 +1777,7 @@ class SettingsPage(QWidget):
         form.addRow(head("GENERAL"))
         form.addRow("Clips folder", fr); form.addRow("Theme", self.theme)
         form.addRow("Background", self.bg_row); form.addRow("  Dim", self.bg_dim_row); form.addRow("  Blur", self.bg_blur_row); form.addRow("", self.bg_hint)
+        form.addRow("Title bar", self.bar_row); form.addRow("", self.bar_lbl)
         form.addRow("", self.start)
         form.addRow(head("UPDATES"))
         self.repo = QLineEdit(CFG.get("update_repo") or DEFAULT_UPDATE_REPO); self.repo.setPlaceholderText("your-github-name/clipstar")
@@ -1833,6 +1840,16 @@ class SettingsPage(QWidget):
     def restart_now(self):
         try: restart_app()
         except OSError as e: self.upd_lbl.setText(f"Installed, but couldn't restart automatically ({e}). Quit and reopen Clipstar."); return
+        self.rec.shutdown(); QApplication.quit()
+
+    def bar_toggled(self, on): CFG["native_titlebar"] = bool(on); save_config(); self.refresh_bar_ui()
+    def refresh_bar_ui(self):
+        changed = self.bar_on.isChecked() != NATIVE_BAR; self.bar_restart.setVisible(changed)
+        self.bar_lbl.setText("Restart Clipstar to switch the title bar." if changed else "You're using the standard Windows title bar." if NATIVE_BAR else
+                             "Clipstar draws its own title bar so it follows your theme and background. Tick this to go back to the Windows one (needs a restart).")
+    def restart_for_bar(self):
+        try: restart_app()
+        except OSError as e: self.bar_lbl.setText(f"Couldn't restart automatically ({e}). Quit and reopen Clipstar."); return
         self.rec.shutdown(); QApplication.quit()
 
     def refresh_bg_ui(self):
@@ -2172,9 +2189,69 @@ class StorageRing(QWidget):
         f = QFont(); f.setBold(True); f.setPointSize(12); p.setFont(f); p.setPen(QColor("#ff6b78") if self.state == "full" else QColor("#f2f4f8"))
         p.drawText(self.rect(), Qt.AlignCenter, "∞" if self.unlimited else f"{int(round(frac * 100))}%")
 
+# --- themed title bar: Clipstar draws its own window controls over the theme gradient / background picture ---
+BAR_H, BTN_W = 30, 46                 # height of the top strip and width of each window button
+TOP_PAD = 0 if NATIVE_BAR else 18     # everything below starts this much lower, to make room for the strip
+
+class WinButtons(QWidget):
+    """Minimise / maximise / close, drawn by hand so they follow the theme."""
+    def __init__(self, win):
+        super().__init__(win); self.win, self.hot, self.down = win, -1, -1
+        self.setFixedSize(BTN_W * 3, BAR_H); self.setMouseTracking(True)
+    def idx(self, x): return max(0, min(2, int(x) // BTN_W))
+    def mouseMoveEvent(self, e):
+        i = self.idx(e.position().x())
+        if i != self.hot: self.hot = i; self.update()
+    def leaveEvent(self, e): self.hot = self.down = -1; self.update()
+    def hideEvent(self, e): self.hot = self.down = -1; super().hideEvent(e)
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton: self.down = self.hot = self.idx(e.position().x()); self.update()
+    def mouseReleaseEvent(self, e):
+        i, d = self.idx(e.position().x()), self.down; self.down = -1; self.update()
+        if e.button() == Qt.LeftButton and d == i and self.rect().contains(e.position().toPoint()): (self.win.showMinimized, self.win.toggle_max, self.win.close)[i]()
+    def paintEvent(self, e):
+        p = QPainter(self); ink = QColor(self.win.bar_color); ink.setAlpha(225); mx = self.win.is_max()
+        for i in range(3):
+            r = QRect(i * BTN_W, 0, BTN_W, BAR_H); c = QColor(ink)
+            if i == self.hot or i == self.down:
+                if i == 2: p.fillRect(r, QColor(232, 17, 35, 190 if self.down == 2 else 255)); c = QColor(255, 255, 255)
+                else: p.fillRect(r, QColor(255, 255, 255, 48 if self.down == i else 28))
+            x, y = r.x() + (BTN_W - 10) // 2, BAR_H // 2
+            p.setPen(QPen(c, 1)); p.setBrush(Qt.NoBrush); p.setRenderHint(QPainter.Antialiasing, True); p.save(); p.translate(0.5, 0.5)      # +0.5: a 1px line lands exactly on a pixel row
+            if i == 0: p.drawLine(x, y, x + 10, y)
+            elif i == 1:
+                if mx:
+                    p.drawRect(x, y - 3, 8, 8)
+                    p.drawPolyline(QPolygonF([QPointF(x + 2, y - 3), QPointF(x + 2, y - 5), QPointF(x + 10, y - 5), QPointF(x + 10, y + 3), QPointF(x + 8, y + 3)]))
+                else: p.drawRect(x, y - 5, 9, 9)
+            else: p.drawLine(x, y - 5, x + 10, y + 5); p.drawLine(x + 10, y - 5, x, y + 5)
+            p.restore()
+        p.end()
+
+class Grip(QWidget):
+    """Invisible handle along a window edge or corner (the window has no frame of its own, so it brings its own resize handles)."""
+    CURSORS = {"l": Qt.SizeHorCursor, "r": Qt.SizeHorCursor, "t": Qt.SizeVerCursor, "b": Qt.SizeVerCursor,
+               "tl": Qt.SizeFDiagCursor, "br": Qt.SizeFDiagCursor, "tr": Qt.SizeBDiagCursor, "bl": Qt.SizeBDiagCursor}
+    def __init__(self, win, edges):
+        super().__init__(win); self.win, self.edges, self.tok = win, edges, None; self.setCursor(self.CURSORS[edges])
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton: self.tok = self.win.drag_begin("size", self.edges, e.globalPosition().toPoint())
+    def mouseMoveEvent(self, e):
+        if self.tok: self.win.drag_apply(self.tok, e.globalPosition().toPoint())
+    def mouseReleaseEvent(self, e): self.tok = None
+
+class EdgeFrame(QWidget):
+    """A one-pixel outline around the whole window, so a window without a frame still has a visible edge."""
+    def __init__(self, win): super().__init__(win); self.setAttribute(Qt.WA_TransparentForMouseEvents)
+    def resizeEvent(self, e):
+        super().resizeEvent(e); r = self.rect(); self.setMask(QRegion(r).subtracted(QRegion(r.adjusted(1, 1, -1, -1))))
+    def paintEvent(self, e): p = QPainter(self); p.fillRect(self.rect(), QColor(255, 255, 255, 46)); p.end()
+
 class MainWindow(QWidget):
     def __init__(self, bus, rec, icon, app):
         super().__init__(); self.app, self.first_hide, self.glow_filter, self.bus = app, True, None, bus
+        self.btns, self.grips, self.edge, self._max, self._restore, self._drag, self.bar_color = None, [], None, False, None, None, QColor("#eef1f6")
+        if not NATIVE_BAR: self.setWindowFlag(Qt.FramelessWindowHint, True)         # the themed title bar replaces the Windows one
         self.glass_alpha, self.glass_stops = None, THEMES["Clipstar"]["stops"]
         self.bg_src, self.bg_cache, self.bg_gen = None, None, 0
         self._status, self._game, self.cur_filter, self.game_btns = "Starting...", "", None, {}
@@ -2200,7 +2277,7 @@ class MainWindow(QWidget):
         for w in (self.st_title, self.st_used, self.st_of, self.st_state): txt.addWidget(w)
         self.store_card = QFrame(); self.store_card.setObjectName("card")
         sr = QHBoxLayout(self.store_card); sr.setContentsMargins(10, 10, 12, 10); sr.setSpacing(8); sr.addWidget(self.ring); sr.addLayout(txt, 1)
-        sb = QVBoxLayout(); sb.setContentsMargins(16, 18, 16, 16); sb.setSpacing(4)
+        sb = QVBoxLayout(); sb.setContentsMargins(16, 18 + TOP_PAD, 16, 16); sb.setSpacing(4)
         sb.addWidget(self.title); sb.addWidget(self.sub); sb.addSpacing(6); sb.addWidget(self.line); sb.addSpacing(14)
         sb.addWidget(self.btn_clips); sb.addWidget(self.btn_settings); sb.addSpacing(14); sb.addWidget(self.games_lbl); sb.addSpacing(2)
         sb.addLayout(self.games_box); sb.addStretch(); sb.addWidget(self.store_card)
@@ -2219,8 +2296,9 @@ class MainWindow(QWidget):
         self.library = LibraryPage(bus); self.player = PlayerPage(bus); self.settings = SettingsPage(bus, rec, self.set_theme)
         self.stack = QStackedWidget()
         for w in (self.library, self.player, self.settings): self.stack.addWidget(w)
-        right = QVBoxLayout(); right.setContentsMargins(24, 16, 24, 18); right.setSpacing(14); right.addLayout(top); right.addWidget(self.stack, 1)
+        right = QVBoxLayout(); right.setContentsMargins(24, 16 + TOP_PAD, 24, 18); right.setSpacing(14); right.addLayout(top); right.addWidget(self.stack, 1)
         root = QHBoxLayout(self); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(0); root.addWidget(self.sidebar); root.addLayout(right, 1)
+        if not NATIVE_BAR: self.build_chrome()
         # ---- wiring
         bus.status.connect(self.on_status); bus.game.connect(self.on_game); bus.settings_changed.connect(self.on_settings_changed); bus.bg_changed.connect(self.on_bg_changed)
         self.library.summary.connect(self.on_summary); self.library.open_clip.connect(self.open_clip)
@@ -2232,6 +2310,67 @@ class MainWindow(QWidget):
     def nav(self, text):
         b = QPushButton(text); b.setObjectName("nav"); b.setCheckable(True); b.setCursor(Qt.PointingHandCursor)
         self.nav_group.addButton(b); return b
+
+    # ---- themed title bar
+    def build_chrome(self):
+        self.grips = [Grip(self, k) for k in ("l", "r", "t", "b", "tl", "tr", "bl", "br")]
+        self.btns = WinButtons(self); self.edge = EdgeFrame(self); self.place_chrome()
+    def place_chrome(self):
+        w, h, g, c = self.width(), self.height(), 5, 10                      # edge handle thickness, corner handle size
+        geo = {"l": (0, c, g, h - 2 * c), "r": (w - g, c, g, h - 2 * c), "t": (c, 0, w - 2 * c, g), "b": (c, h - g, w - 2 * c, g),
+               "tl": (0, 0, c, c), "tr": (w - c, 0, c, c), "bl": (0, h - c, c, c), "br": (w - c, h - c, c, c)}
+        for gr in self.grips: gr.setGeometry(*geo[gr.edges])
+        self.btns.move(w - self.btns.width(), 0); self.btns.hot = self.btns.down = -1; self.edge.setGeometry(0, 0, w, h)
+    def sync_chrome(self):
+        mx = self.is_max()
+        for gr in self.grips: gr.setVisible(not mx)
+        self.edge.setVisible(not mx); self.btns.update()
+    def is_max(self): return self._max or self.isMaximized()
+    def toggle_max(self):
+        """Maximise to the screen's usable area (so the taskbar stays visible) or go back to the previous size."""
+        if self.isMaximized(): self.showNormal()
+        elif self._max: self._max = False; self.setGeometry(self._restore)
+        else: self._restore = self.geometry(); self._max = True; self.setGeometry((self.screen() or QApplication.primaryScreen()).availableGeometry())
+        if self.btns is not None: self.sync_chrome()
+    def drag_begin(self, mode, edges, gpos): return [mode, edges, gpos, self.geometry(), False]
+    def drag_apply(self, tok, gpos):
+        mode, edges, p0, g0, moving = tok; d = gpos - p0
+        if mode == "move":
+            if not moving:
+                if abs(d.x()) + abs(d.y()) < 4: return                      # a click or double-click, not a drag
+                tok[4] = True
+                if self.is_max():                                           # dragging a maximised window brings it back, staying under the cursor
+                    fx, fy = (p0.x() - g0.x()) / max(1, g0.width()), p0.y() - g0.y(); self.toggle_max(); g = self.geometry()
+                    g.moveTo(int(p0.x() - fx * g.width()), p0.y() - fy); tok[3] = g0 = g
+            scr = QApplication.screenAt(gpos); top = scr.availableGeometry().top() if scr else 0
+            n = g0.topLeft() + d; self.move(n.x(), max(top, n.y())); return    # never lose the title strip above the screen
+        x, y, w, h = g0.x(), g0.y(), g0.width(), g0.height(); mw, mh = self.minimumWidth(), self.minimumHeight()
+        if "r" in edges: w = max(mw, g0.width() + d.x())
+        if "b" in edges: h = max(mh, g0.height() + d.y())
+        if "l" in edges: w = max(mw, g0.width() - d.x()); x = g0.right() + 1 - w
+        if "t" in edges: h = max(mh, g0.height() - d.y()); y = g0.bottom() + 1 - h
+        self.setGeometry(x, y, w, h)
+    def _in_bar(self, p):
+        """Empty space in the top strip / top bar (and the logo area of the sidebar) drags the window."""
+        if p.x() < self.sidebar.width(): return p.y() < self.line.geometry().bottom() + 10
+        return p.y() < self.stack.geometry().top() - 8
+    def mousePressEvent(self, e):
+        if self.btns is not None and e.button() == Qt.LeftButton and self._in_bar(e.position().toPoint()):
+            self._drag = self.drag_begin("move", "", e.globalPosition().toPoint()); e.accept()
+        else: super().mousePressEvent(e)
+    def mouseMoveEvent(self, e):
+        if self._drag: self.drag_apply(self._drag, e.globalPosition().toPoint())
+        else: super().mouseMoveEvent(e)
+    def mouseReleaseEvent(self, e): self._drag = None; super().mouseReleaseEvent(e)
+    def mouseDoubleClickEvent(self, e):
+        if self.btns is not None and e.button() == Qt.LeftButton and self._in_bar(e.position().toPoint()): self._drag = None; self.toggle_max()
+        else: super().mouseDoubleClickEvent(e)
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        if self.btns is not None: self.place_chrome()
+    def changeEvent(self, e):
+        if e.type() == QEvent.WindowStateChange and self.btns is not None: self.sync_chrome()
+        super().changeEvent(e)
 
     # ---- navigation
     def show_library(self, game):
@@ -2318,7 +2457,7 @@ class MainWindow(QWidget):
 
     def set_theme(self, name):
         t = THEMES.get(name, THEMES["Clipstar"]); a, b = t["accent"], t.get("accent2", t["accent"])
-        want = IS_WIN
+        want = IS_WIN and self.btns is None      # the acrylic look needs the Windows frame; with Clipstar's own title bar the window is solid
         if want != self.testAttribute(Qt.WA_TranslucentBackground):
             vis = self.isVisible(); self.setAttribute(Qt.WA_TranslucentBackground, want)
             if vis: self.hide(); self.show()
@@ -2329,7 +2468,8 @@ class MainWindow(QWidget):
                 vis = self.isVisible(); self.setAttribute(Qt.WA_TranslucentBackground, False)
                 if vis: self.hide(); self.show()
         f = QFont(); f.setFamilies(["Segoe UI Variable Display", "Segoe UI", "Inter"]); f.setPointSize(10); self.app.setFont(f)
-        self.glass_stops = t["stops"]; self.glass_alpha = 0.93 if backdrop else 1.0
+        self.glass_stops = t["stops"]; self.glass_alpha = 0.93 if backdrop else 1.0; self.bar_color = QColor(t["text"])
+        if self.btns is not None: self.btns.update()
         self.app.setStyleSheet(stylesheet(t, solid=not backdrop)); self.update()
         self.title.set_colors(a, b); self.line.set_colors(a, b); self.ring.c1, self.ring.c2 = a, b; self.ring.update()
         self.title.setGraphicsEffect(shadow(self.title, a, 14)); self.line.setGraphicsEffect(shadow(self.line, a, 20))
