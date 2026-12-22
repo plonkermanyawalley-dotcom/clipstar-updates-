@@ -1,7 +1,7 @@
 {
-  "version": "1.2.0",
-  "notes": "New: animated popup with a thumbnail when a clip is saved (matches your theme; corner and time in Settings). Favourite clips: click the star on a clip, favourites get their own sidebar list and are never removed by 'delete my oldest clips'. Short-clip hotkey: optionally set a second key (e.g. F7) that saves just the last 5-120 seconds. Test recording button in Settings: records 3 seconds and explains in plain words what's wrong if it can't. Plus CS2 auto-clip (beta) from 1.1.0.",
-  "file": "releases/clipstar-1.2.0.py",
-  "sha256": "42163bbb7401805b704e5fee7c1a4f1513a557d1c79d582cb165e8d67dec4301",
+  "version": "1.3.0",
+  "notes": "Custom background: pick your own picture in Settings, with Dim and Blur sliders. Changes apply instantly.",
+  "file": "releases/clipstar-1.3.0.py",
+  "sha256": "ac026209c99c615441107afcff6ee166be002dd630e1efb48178febee5b1db51",
   "min_launcher": 1
 }

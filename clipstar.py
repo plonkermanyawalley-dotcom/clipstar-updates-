@@ -20,16 +20,17 @@ try:
 except ImportError:
     winreg = winsound = None
 from PySide6.QtCore import Qt, QUrl, QSize, Signal, QObject, QEvent, QVariantAnimation, QTimer, QMimeData, QRectF
-from PySide6.QtGui import QIcon, QPixmap, QPainter, QPolygonF, QColor, QFont, QLinearGradient, QPainterPath, QPen, QBrush
+from PySide6.QtGui import QIcon, QPixmap, QPainter, QPolygonF, QColor, QFont, QLinearGradient, QPainterPath, QPen, QBrush, QImage
 from PySide6.QtCore import QPointF, QEasingCurve
 from PySide6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, QTabWidget, QLabel,
     QPushButton, QListWidget, QListWidgetItem, QSlider, QComboBox, QSpinBox, QCheckBox, QLineEdit,
     QFormLayout, QScrollArea, QFileDialog, QMessageBox, QSystemTrayIcon, QMenu, QGraphicsDropShadowEffect,
-    QFrame, QGridLayout, QButtonGroup, QStackedWidget, QDoubleSpinBox)
+    QFrame, QGridLayout, QButtonGroup, QStackedWidget, QDoubleSpinBox,
+    QGraphicsScene, QGraphicsPixmapItem, QGraphicsBlurEffect)
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
 from PySide6.QtMultimediaWidgets import QVideoWidget
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 DEFAULT_UPDATE_REPO = "plonkermanyawalley-dotcom/clipstar-updates-"          # "owner/repo" on GitHub
 FROZEN = getattr(sys, "frozen", False)
 APP_DIR = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent
@@ -46,7 +47,7 @@ DEFAULTS = {
     "hotkey": "f8", "clip_seconds": 60, "fps": 60, "width": 1280, "height": 960,
     "encoder": "h264_nvenc", "bitrate": "12M", "monitor": 0,
     "system_audio": "__default__", "mic_audio": None, "system_volume": 1.0, "mic_volume": 1.0,
-    "record_mode": "auto", "app_list": ["cs2.exe"], "game_names": {}, "steam_detect": True, "update_repo": "", "auto_update": True, "auto_clip": False, "auto_events": ["multi3", "multi4", "ace", "quick"], "auto_pre": 12, "auto_post": 6, "quick_n": 3, "quick_window": 8, "auto_sound": False, "gsi_token": "", "hotkey2": "", "short_seconds": 15, "toast_on": True, "toast_pos": "bottom-right", "toast_secs": 4, "storage_limit_gb": 50.0, "when_full": "stop", "sound_volume": 0.7, "clips_dir": str(Path.home() / "Videos" / "clipstar"),
+    "record_mode": "auto", "app_list": ["cs2.exe"], "game_names": {}, "steam_detect": True, "update_repo": "", "auto_update": True, "auto_clip": False, "auto_events": ["multi3", "multi4", "ace", "quick"], "auto_pre": 12, "auto_post": 6, "quick_n": 3, "quick_window": 8, "auto_sound": False, "gsi_token": "", "hotkey2": "", "short_seconds": 15, "bg_dim": 45, "bg_blur": 20, "bg_name": "", "toast_on": True, "toast_pos": "bottom-right", "toast_secs": 4, "storage_limit_gb": 50.0, "when_full": "stop", "sound_volume": 0.7, "clips_dir": str(Path.home() / "Videos" / "clipstar"),
     "beep": True, "theme": "Clipstar",
 }
 def load_config():
@@ -812,8 +813,43 @@ def confirm_boot():
     try: (UPD_DIR / "pending.json").unlink()
     except OSError: pass
 
+# --- custom background picture ---
+BG_FILE = CONFIG_DIR / "background.jpg"
+def import_background(src):
+    """Copy a picture into Clipstar's data folder (shrunk to at most 2560 px) so moving or deleting the original never breaks it. Returns (ok, message)."""
+    img = QImage(str(src))                       # animated files give their first frame
+    if img.isNull(): return False, "Couldn't open that picture. Try a PNG or JPG."
+    if max(img.width(), img.height()) > 2560: img = img.scaled(2560, 2560, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+    flat = QImage(img.size(), QImage.Format_RGB32); flat.fill(QColor(10, 11, 15))        # see-through pictures go on dark
+    q = QPainter(flat); q.drawImage(0, 0, img); q.end()
+    tmp = BG_FILE.with_suffix(".tmp.jpg")
+    try:
+        if not flat.save(str(tmp), "JPG", 92): return False, "Couldn't save that picture."
+        os.replace(tmp, BG_FILE)
+    except OSError as e: return False, f"Couldn't save that picture ({e})."
+    return True, ""
+
+def blur_pixmap(pm, radius):
+    """Soft blur with Qt's own blur effect. The picture is first padded with a stretched copy of itself so its edges don't fade out."""
+    if radius < 0.5: return pm
+    pad = int(radius * 2) + 2; W, H = pm.width() + 2 * pad, pm.height() + 2 * pad
+    canvas = QPixmap(W, H); canvas.fill(Qt.transparent); q = QPainter(canvas); q.setRenderHint(QPainter.SmoothPixmapTransform)
+    q.drawPixmap(QRectF(0, 0, W, H), pm, QRectF(pm.rect())); q.drawPixmap(pad, pad, pm); q.end()
+    scene = QGraphicsScene(); item = QGraphicsPixmapItem(canvas); eff = QGraphicsBlurEffect(); eff.setBlurRadius(radius); eff.setBlurHints(QGraphicsBlurEffect.QualityHint)
+    item.setGraphicsEffect(eff); scene.addItem(item)
+    out = QPixmap(W, H); out.fill(Qt.transparent); q = QPainter(out); scene.render(q, QRectF(0, 0, W, H), QRectF(0, 0, W, H)); q.end()
+    return out.copy(pad, pad, pm.width(), pm.height())
+
+def load_background(blur):
+    """The saved background picture, blurred and ready to paint (None when there isn't one or the file is broken)."""
+    if not BG_FILE.exists(): return None
+    pm = QPixmap(str(BG_FILE))
+    if pm.isNull(): return None
+    if pm.width() > 1600: pm = pm.scaledToWidth(1600, Qt.SmoothTransformation)
+    return blur_pixmap(pm, max(0, min(100, int(blur))) * 0.45)
+
 class Bus(QObject):
-    game = Signal(str); storage_full = Signal(); settings_changed = Signal(); toast = Signal(str)
+    game = Signal(str); storage_full = Signal(); settings_changed = Signal(); toast = Signal(str); bg_changed = Signal(bool)
     clip_saved = Signal(str); test_result = Signal(object); status = Signal(str); thumb_ready = Signal(str); hotkey_set = Signal(str); update_state = Signal(object)
 
 LOGO_PNG_B64 = (
@@ -1672,6 +1708,20 @@ class SettingsPage(QWidget):
         fr = QHBoxLayout(); fr.addWidget(self.folder); fr.addWidget(br)
         self.theme = self.combo([(k, k) for k in THEMES], CFG["theme"]); self.theme.currentIndexChanged.connect(
             lambda: self.apply_theme(self.theme.currentData()))
+        self.bg_pick = QPushButton("Choose picture..."); self.bg_pick.clicked.connect(self.pick_background)
+        self.bg_clear = QPushButton("Remove"); self.bg_clear.clicked.connect(self.clear_background)
+        self.bg_name = QLabel(""); self.bg_name.setObjectName("hint")
+        bl = QHBoxLayout(); bl.setContentsMargins(0, 0, 0, 0); bl.addWidget(self.bg_pick); bl.addWidget(self.bg_clear); bl.addWidget(self.bg_name, 1)
+        self.bg_row = QWidget(); self.bg_row.setLayout(bl)
+        def slider_row(lo, hi, val):
+            sl = QSlider(Qt.Horizontal); sl.setRange(lo, hi); sl.setValue(val); lb = QLabel(f"{val}%"); lb.setFixedWidth(44)
+            h = QHBoxLayout(); h.setContentsMargins(0, 0, 0, 0); h.addWidget(sl, 1); h.addWidget(lb); w = QWidget(); w.setLayout(h); return sl, lb, w
+        self.bg_dim, self.bg_dim_lbl, self.bg_dim_row = slider_row(0, 90, int(CFG.get("bg_dim", 45)))
+        self.bg_blur, self.bg_blur_lbl, self.bg_blur_row = slider_row(0, 100, int(CFG.get("bg_blur", 20)))
+        self.bg_hint = QLabel("Changes apply straight away. Dim keeps text readable; blur softens busy pictures. The picture is copied into Clipstar's data folder, so you can move or delete the original. Still pictures only (animated files use their first frame)."); self.bg_hint.setObjectName("hint"); self.bg_hint.setWordWrap(True)
+        self.bg_timer = QTimer(self); self.bg_timer.setSingleShot(True); self.bg_timer.setInterval(140); self.bg_timer.timeout.connect(self.bg_apply); self._bg_reblur = False
+        self.bg_dim.valueChanged.connect(lambda v: self.bg_slid("bg_dim", v, self.bg_dim_lbl, False)); self.bg_blur.valueChanged.connect(lambda v: self.bg_slid("bg_blur", v, self.bg_blur_lbl, True))
+        self.refresh_bg_ui()
         def head(t): l = QLabel(t); l.setObjectName("status"); return l
         form.addRow(head("RECORDING"))
         for lab, w in (("Clip hotkey", self.hk), ("Short-clip hotkey", self.hk2_row), ("Clip length", self.len_row), ("", self.buf_lbl), ("Resolution", self.res), ("Frame rate", self.fps),
@@ -1720,6 +1770,7 @@ class SettingsPage(QWidget):
         form.addRow("", self.t_on); form.addRow("  Popup corner / time", trow2)
         form.addRow(head("GENERAL"))
         form.addRow("Clips folder", fr); form.addRow("Theme", self.theme)
+        form.addRow("Background", self.bg_row); form.addRow("  Dim", self.bg_dim_row); form.addRow("  Blur", self.bg_blur_row); form.addRow("", self.bg_hint)
         form.addRow("", self.start)
         form.addRow(head("UPDATES"))
         self.repo = QLineEdit(CFG.get("update_repo") or DEFAULT_UPDATE_REPO); self.repo.setPlaceholderText("your-github-name/clipstar")
@@ -1783,6 +1834,25 @@ class SettingsPage(QWidget):
         try: restart_app()
         except OSError as e: self.upd_lbl.setText(f"Installed, but couldn't restart automatically ({e}). Quit and reopen Clipstar."); return
         self.rec.shutdown(); QApplication.quit()
+
+    def refresh_bg_ui(self):
+        has = BG_FILE.exists()
+        for w in (self.bg_clear, self.bg_dim, self.bg_blur): w.setEnabled(has)
+        self.bg_name.setText((CFG.get("bg_name") or "Custom picture") if has else "None - using the theme's own background")
+    def pick_background(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Choose a background picture", str(Path.home() / "Pictures"), "Pictures (*.png *.jpg *.jpeg *.webp *.bmp *.gif)")
+        if not f: return
+        ok, msg = import_background(f)
+        if not ok: self.bg_name.setText(msg); return
+        CFG["bg_name"] = Path(f).name; save_config(); self.refresh_bg_ui(); self.bus.bg_changed.emit(True)
+    def clear_background(self):
+        try: BG_FILE.unlink()
+        except OSError: pass
+        CFG["bg_name"] = ""; save_config(); self.refresh_bg_ui(); self.bus.bg_changed.emit(True)
+    def bg_slid(self, key, v, lbl, reblur):
+        lbl.setText(f"{v}%"); CFG[key] = int(v); self._bg_reblur = self._bg_reblur or reblur; self.bg_timer.start()      # wait for the slider to settle
+    def bg_apply(self):
+        save_config(); r, self._bg_reblur = self._bg_reblur, False; self.bus.bg_changed.emit(r)
 
     def preview_toast(self):
         tm = getattr(self.bus, "toaster", None)
@@ -2106,6 +2176,7 @@ class MainWindow(QWidget):
     def __init__(self, bus, rec, icon, app):
         super().__init__(); self.app, self.first_hide, self.glow_filter, self.bus = app, True, None, bus
         self.glass_alpha, self.glass_stops = None, THEMES["Clipstar"]["stops"]
+        self.bg_src, self.bg_cache, self.bg_gen = None, None, 0
         self._status, self._game, self.cur_filter, self.game_btns = "Starting...", "", None, {}
         self.setObjectName("root"); self.setAttribute(Qt.WA_StyledBackground, True)
         self.setWindowTitle("Clipstar"); self.setWindowIcon(icon); self.resize(1280, 800); self.setMinimumSize(1020, 640)
@@ -2151,12 +2222,12 @@ class MainWindow(QWidget):
         right = QVBoxLayout(); right.setContentsMargins(24, 16, 24, 18); right.setSpacing(14); right.addLayout(top); right.addWidget(self.stack, 1)
         root = QHBoxLayout(self); root.setContentsMargins(0, 0, 0, 0); root.setSpacing(0); root.addWidget(self.sidebar); root.addLayout(right, 1)
         # ---- wiring
-        bus.status.connect(self.on_status); bus.game.connect(self.on_game); bus.settings_changed.connect(self.on_settings_changed)
+        bus.status.connect(self.on_status); bus.game.connect(self.on_game); bus.settings_changed.connect(self.on_settings_changed); bus.bg_changed.connect(self.on_bg_changed)
         self.library.summary.connect(self.on_summary); self.library.open_clip.connect(self.open_clip)
         self.player.back.connect(lambda: self.stack.setCurrentIndex(0)); self.player.deleted.connect(self.on_deleted)
         self.searchbox.textChanged.connect(self.on_search)
         self.store_timer = QTimer(self); self.store_timer.timeout.connect(self.update_storage); self.store_timer.start(20000)
-        self.set_theme(CFG["theme"]); self.refresh_chip(); self.render_pill(); self.library.refresh()
+        self.set_theme(CFG["theme"]); self.reload_background(); self.refresh_chip(); self.render_pill(); self.library.refresh()
 
     def nav(self, text):
         b = QPushButton(text); b.setObjectName("nav"); b.setCheckable(True); b.setCursor(Qt.PointingHandCursor)
@@ -2224,7 +2295,26 @@ class MainWindow(QWidget):
             for pos, col in zip((0.0, 0.5, 1.0), self.glass_stops):
                 c = QColor(col); c.setAlphaF(self.glass_alpha); g.setColorAt(pos, c)
             p.fillRect(self.rect(), g); p.end()
+        if self.bg_src is not None and self.glass_alpha is not None:       # custom background: picture, then a dim layer in the theme's colour
+            p = QPainter(self); r = e.rect(); dpr = self.devicePixelRatioF() or 1.0
+            p.drawPixmap(QPointF(r.x(), r.y()), self._bg_pixmap(), QRectF(r.x() * dpr, r.y() * dpr, r.width() * dpr, r.height() * dpr))
+            d = QColor(self.glass_stops[0]); d.setAlpha(int(2.55 * max(0, min(90, int(CFG.get("bg_dim", 45)))))); p.fillRect(r, d); p.end()
         super().paintEvent(e)
+
+    def reload_background(self):
+        """(Re)load the custom background and repaint. Harmless if there is none or the file is broken."""
+        try: self.bg_src = load_background(int(CFG.get("bg_blur", 20)))
+        except Exception as ex: print("background error:", ex, flush=True); self.bg_src = None
+        self.bg_gen += 1; self.bg_cache = None; self.update()
+    def on_bg_changed(self, reblur):
+        if reblur: self.reload_background()
+        else: self.update()
+    def _bg_pixmap(self):
+        dpr = self.devicePixelRatioF() or 1.0; w, h = max(1, int(self.width() * dpr)), max(1, int(self.height() * dpr)); key = (w, h, self.bg_gen)
+        if self.bg_cache and self.bg_cache[0] == key: return self.bg_cache[1]
+        pm = self.bg_src.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)      # "cover" fit, centred
+        pm = pm.copy((pm.width() - w) // 2, (pm.height() - h) // 2, w, h); pm.setDevicePixelRatio(dpr)
+        self.bg_cache = (key, pm); return pm
 
     def set_theme(self, name):
         t = THEMES.get(name, THEMES["Clipstar"]); a, b = t["accent"], t.get("accent2", t["accent"])
